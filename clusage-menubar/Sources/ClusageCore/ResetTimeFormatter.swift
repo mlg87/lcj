@@ -91,6 +91,65 @@ public func menuBarCountdown(to date: Date?, from now: Date = Date()) -> String 
     return "\(minutes)m"
 }
 
+/// UTC Gregorian calendar: both providers' monthly budgets roll over at 00:00 UTC.
+public var utcCalendar: Calendar {
+    var utc = Calendar(identifier: .gregorian)
+    utc.timeZone = TimeZone(identifier: "UTC") ?? utc.timeZone
+    return utc
+}
+
+/// true when `resetsAt` falls in the first hour of the 1st of a month in `calendar`, i.e. the
+/// budget is a calendar month. WHY a tolerance: ChatGPT reports resets a second past midnight
+/// (`reset_at` 1788220801 = 2026-09-01T00:00:01Z), so an exact-midnight check would miss it.
+public func isMonthBoundaryReset(_ resetsAt: Date?, calendar: Calendar = utcCalendar) -> Bool {
+    guard let resetsAt else { return false }
+    let c = calendar.dateComponents([.day, .hour], from: resetsAt)
+    return c.day == 1 && c.hour == 0
+}
+
+/// Short uppercase name of the month a budget period covers ("DEC"), taken from the instant it
+/// resets. The reset opens the NEXT period, so the label is read a day earlier: a reset at
+/// 00:00:01 UTC on Jan 1 closes December. Read in UTC by default, because a Sep 1 00:00 UTC
+/// reset is already Sep 1 in local time east of UTC. "MO" when the reset is unknown or is not a
+/// calendar-month boundary (e.g. a billing anniversary on the 15th), where a month name would
+/// mislabel the period.
+public func budgetMonthLabel(resetsAt: Date?, calendar: Calendar = utcCalendar,
+                             locale: Locale = .autoupdatingCurrent) -> String {
+    guard let resetsAt, isMonthBoundaryReset(resetsAt, calendar: calendar),
+          let periodDay = calendar.date(byAdding: .day, value: -1, to: resetsAt)
+    else { return "MO" }
+    let key = "\(locale.identifier)|\(calendar.identifier)|\(calendar.timeZone.identifier)"
+    let fmt = monthFormatters.get(key) {
+        let fmt = DateFormatter()
+        fmt.locale = locale
+        fmt.calendar = calendar
+        fmt.timeZone = calendar.timeZone
+        fmt.setLocalizedDateFormatFromTemplate("MMM")
+        return fmt
+    }
+    return fmt.string(from: periodDay)
+        .trimmingCharacters(in: CharacterSet(charactersIn: ".")).uppercased()
+}
+
+/// Formatters keyed by their configuration. WHY: the month label and spend amounts are drawn
+/// on every menu bar redraw and width pass, and building a formatter (plus resolving a
+/// localized template) is the expensive part. Formatters are only read after creation.
+final class FormatterCache<F: Formatter>: @unchecked Sendable {
+    private let lock = NSLock()
+    private var store: [String: F] = [:]
+
+    func get(_ key: String, make: () -> F) -> F {
+        lock.lock()
+        defer { lock.unlock() }
+        if let f = store[key] { return f }
+        let f = make()
+        store[key] = f
+        return f
+    }
+}
+
+private let monthFormatters = FormatterCache<DateFormatter>()
+
 /// Local midnight at the start of the next calendar month — when a
 /// month-to-date budget "resets". nil only if the calendar math fails.
 public func startOfNextMonth(after now: Date, calendar: Calendar = .current) -> Date? {
