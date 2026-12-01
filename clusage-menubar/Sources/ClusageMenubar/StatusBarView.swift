@@ -40,8 +40,11 @@ final class StatusBarView: NSView {
 
     // Fonts. Two rows split 22pt, so labels can be larger than the old 3-row stack:
     // 7pt labels / 9pt monospaced-digit values (two-column update 2026-07-11).
-    private static let labelFont   = NSFont.systemFont(ofSize: 7, weight: .semibold)
+    private static let labelFont   = NSFont.systemFont(ofSize: 7, weight: .bold)
     private static let percentFont = NSFont.monospacedDigitSystemFont(ofSize: 9, weight: .medium)
+    /// Full-strength, bold 7pt labels match the Remaining and Center Dash views; secondaryLabelColor
+    /// (~55%) was unreadable on a wallpaper-tinted bar.
+    private static let labelTextColor = NSColor.labelColor
     private static let timeFont    = NSFont.monospacedDigitSystemFont(ofSize: 9, weight: .medium)
 
     // Mini progress bar dimensions
@@ -67,6 +70,13 @@ final class StatusBarView: NSView {
     var snapshot: UsageSnapshot?
     var resetDate: Date?   // session.resetsAt — shown in the bottom-left cell
     var isDegraded = false
+
+    /// Usage-based orgs have no 5-hour/weekly windows; their monthly budget stands in for
+    /// them in every menu bar style. Same condition as the dropdown card.
+    private var spendOnly: Spend? {
+        guard !isDegraded, let snap = snapshot, snap.session == nil, snap.weeklyAll == nil else { return nil }
+        return snap.spend
+    }
 
     // Codex column state (see CodexScanner / CodexPlanFetcher / CodexDisplayStore)
     var codexSummary: CodexSummary?
@@ -146,13 +156,22 @@ final class StatusBarView: NSView {
         let sepUnit = Self.sepPad + Self.sepW + Self.sepPad
         var w: CGFloat = 4   // 2pt inset on each side
         if showsClaudeColumn {
-            let m = gridMetrics()
-            w += m.leftColW + sepUnit + m.rightColW
+            w += glyphBlockW
+            if spendOnly != nil {
+                w += cellGridWidth(spendGridColumns())
+            } else {
+                let m = gridMetrics()
+                w += m.leftColW + sepUnit + m.rightColW
+            }
             if showsCodexColumn { w += sepUnit }
         }
-        if showsCodexColumn { w += cellGridWidth(codexGridColumns()) }
+        if showsCodexColumn { w += glyphBlockW + cellGridWidth(codexGridColumns()) }
         return w
     }
+
+    /// Provider mark at the left of each grid block, so the two blocks are told apart
+    /// without relying on labels (both can read "MO").
+    private var glyphBlockW: CGFloat { iconColumnW() + Self.iconRowGap }
 
     // MARK: - Grid metrics
 
@@ -200,10 +219,16 @@ final class StatusBarView: NSView {
     // MARK: - Drawing
 
     override func draw(_ dirtyRect: NSRect) {
-        switch style {
-        case .grid:      drawGrid()
-        case .remaining: drawRemaining()
-        case .centerDash: drawCenterDash()
+        // WHY resolve against the status button's appearance: the menu bar tints itself from
+        // the wallpaper, so its text can be light-on-dark while the app is in Light mode.
+        // Dynamic colors (labelColor) must resolve against what the menu bar is rendering,
+        // not the app's appearance, or labels come out dark gray on a dark bar.
+        (superview?.effectiveAppearance ?? effectiveAppearance).performAsCurrentDrawingAppearance {
+            switch style {
+            case .grid:      drawGrid()
+            case .remaining: drawRemaining()
+            case .centerDash: drawCenterDash()
+            }
         }
     }
 
@@ -214,20 +239,28 @@ final class StatusBarView: NSView {
         var x: CGFloat = 2
 
         if showsClaudeColumn {
-            let e = entriesForDisplay()
-            let m = gridMetrics()
-            drawRow(entry: e.session, x: x, centerY: topY, labelW: m.leftLabelW, pctW: m.pctW)
-            drawTimeRow(x: x, centerY: botY, labelW: m.leftLabelW)
+            drawClaudeIcon(center: NSPoint(x: x + iconColumnW() / 2, y: midY))
+            x += glyphBlockW
+            if spendOnly != nil {
+                x = drawCellGrid(spendGridColumns(), x: x, topY: topY, botY: botY)
+            } else {
+                let e = entriesForDisplay()
+                let m = gridMetrics()
+                drawRow(entry: e.session, x: x, centerY: topY, labelW: m.leftLabelW, pctW: m.pctW)
+                drawTimeRow(x: x, centerY: botY, labelW: m.leftLabelW)
 
-            x = drawSeparator(x: x + m.leftColW, midY: midY)
-            drawRow(entry: e.week,  x: x, centerY: topY, labelW: m.rightLabelW, pctW: m.pctW)
-            drawRow(entry: e.fable, x: x, centerY: botY, labelW: m.rightLabelW, pctW: m.pctW)
-            x += m.rightColW
+                x = drawSeparator(x: x + m.leftColW, midY: midY)
+                drawRow(entry: e.week,  x: x, centerY: topY, labelW: m.rightLabelW, pctW: m.pctW)
+                drawRow(entry: e.fable, x: x, centerY: botY, labelW: m.rightLabelW, pctW: m.pctW)
+                x += m.rightColW
+            }
 
             if showsCodexColumn { x = drawSeparator(x: x, midY: midY) }
         }
 
         if showsCodexColumn {
+            drawCodexIcon(center: NSPoint(x: x + iconColumnW() / 2, y: midY))
+            x += glyphBlockW
             drawCellGrid(codexGridColumns(), x: x, topY: topY, botY: botY)
         }
     }
@@ -272,7 +305,7 @@ final class StatusBarView: NSView {
             width: Self.sepW,
             height: Self.sepH
         )
-        NSColor.labelColor.withAlphaComponent(0.25).setFill()
+        NSColor.labelColor.withAlphaComponent(0.4).setFill()
         NSBezierPath(rect: sepRect).fill()
         return x + Self.sepPad + Self.sepW + Self.sepPad
     }
@@ -283,7 +316,7 @@ final class StatusBarView: NSView {
     private func drawRightAlignedLabel(_ label: String, x: CGFloat, labelW: CGFloat, centerY: CGFloat) {
         let attrs: [NSAttributedString.Key: Any] = [
             .font: Self.labelFont,
-            .foregroundColor: NSColor.secondaryLabelColor,
+            .foregroundColor: Self.labelTextColor,
         ]
         let str  = label as NSString
         let size = str.size(withAttributes: attrs)
@@ -292,6 +325,13 @@ final class StatusBarView: NSView {
     }
 
     /// 9pt monospaced-digit value, right-aligned to rightEdge so digits line up.
+    private func drawLeftAlignedValue(_ value: String, tint: NSColor, leftEdge: CGFloat, centerY: CGFloat) {
+        let attrs: [NSAttributedString.Key: Any] = [.font: Self.percentFont, .foregroundColor: tint]
+        let str  = value as NSString
+        let size = str.size(withAttributes: attrs)
+        str.draw(at: NSPoint(x: leftEdge, y: centerY - size.height / 2), withAttributes: attrs)
+    }
+
     private func drawRightAlignedValue(_ value: String, tint: NSColor, rightEdge: CGFloat, centerY: CGFloat) {
         let attrs: [NSAttributedString.Key: Any] = [
             .font: Self.percentFont,
@@ -306,7 +346,7 @@ final class StatusBarView: NSView {
     /// Horizontal mini gauge (track + fill) starting at x.
     private func drawMiniBar(percent: Int, color: NSColor, x: CGFloat, centerY: CGFloat) {
         let trackRect = NSRect(x: x, y: centerY - Self.barH / 2, width: Self.barW, height: Self.barH)
-        NSColor.labelColor.withAlphaComponent(0.15).setFill()
+        NSColor.labelColor.withAlphaComponent(0.3).setFill()
         NSBezierPath(roundedRect: trackRect, xRadius: Self.barCorner, yRadius: Self.barCorner).fill()
         let fillW = CGFloat(percent) / 100 * Self.barW
         if fillW > 0 {
@@ -338,6 +378,9 @@ final class StatusBarView: NSView {
         let bottomLabel: String
         let top: GridCell
         let bottom: GridCell
+        /// true → cells hug the left edge (bar then % right after it) instead of right-aligning
+        /// digits. Used for the monthly budget, whose two rows differ a lot in width.
+        var leading = false
     }
 
     private func cellContentW(_ cell: GridCell) -> CGFloat {
@@ -369,13 +412,21 @@ final class StatusBarView: NSView {
         return w
     }
 
-    private func drawCell(_ cell: GridCell, x: CGFloat, contentW: CGFloat, centerY: CGFloat) {
+    private func drawCell(_ cell: GridCell, x: CGFloat, contentW: CGFloat, centerY: CGFloat, leading: Bool = false) {
         switch cell {
         case .gauge(let percent, let text, let color):
             drawMiniBar(percent: percent, color: color, x: x, centerY: centerY)
-            drawRightAlignedValue(text, tint: .labelColor, rightEdge: x + contentW, centerY: centerY)
+            if leading {
+                drawLeftAlignedValue(text, tint: .labelColor, leftEdge: x + Self.barW + Self.barTextGap, centerY: centerY)
+            } else {
+                drawRightAlignedValue(text, tint: .labelColor, rightEdge: x + contentW, centerY: centerY)
+            }
         case .text(let value, let tint):
-            drawRightAlignedValue(value, tint: tint, rightEdge: x + contentW, centerY: centerY)
+            if leading {
+                drawLeftAlignedValue(value, tint: tint, leftEdge: x, centerY: centerY)
+            } else {
+                drawRightAlignedValue(value, tint: tint, rightEdge: x + contentW, centerY: centerY)
+            }
         case .empty:
             break
         }
@@ -395,17 +446,44 @@ final class StatusBarView: NSView {
                 drawRightAlignedLabel(cols[i].bottomLabel, x: cx, labelW: m.labelW, centerY: botY)
             }
             let contentX = cx + m.labelW + Self.labelBarGap
-            drawCell(cols[i].top, x: contentX, contentW: m.contentW, centerY: topY)
-            drawCell(cols[i].bottom, x: contentX, contentW: m.contentW, centerY: botY)
+            drawCell(cols[i].top, x: contentX, contentW: m.contentW, centerY: topY, leading: cols[i].leading)
+            drawCell(cols[i].bottom, x: contentX, contentW: m.contentW, centerY: botY, leading: cols[i].leading)
             cx = contentX + m.contentW + Self.cellGap
         }
         return cx - Self.cellGap
+    }
+
+    /// Claude's usage-based budget in dollars; same cells as Codex credits.
+    private func spendGridColumns() -> [GridColumn] {
+        guard let spend = spendOnly else { return [] }
+        return monthlyBudgetColumns(
+            month: budgetMonthLabel(resetsAt: spend.nextReset(after: renderDate), calendar: spend.periodCalendar),
+            percent: spend.percent, color: fillColor(for: spend.percent),
+            used: "\(formatCost(spend.amount(spend.usedMinor))) / \(formatCost(spend.amount(spend.limitMinor)))")
+    }
+
+
+    /// Monthly budget as one column: month gauge over "USED x / limit". No reset or LEFT cell:
+    /// the limit makes what is left readable, and both providers reset at month end (UTC) with
+    /// the exact time in the dropdown, so extra cells would only cost menu bar width.
+    private func monthlyBudgetColumns(month: String, percent: Int, color: NSColor, used: String) -> [GridColumn] {
+        [GridColumn(topLabel: month, bottomLabel: "USED",
+                    top: .gauge(percent: percent, text: "\(percent)%", color: color),
+                    bottom: .text(used, tint: .labelColor), leading: true)]
     }
 
     /// The Codex 2×2 block: 1D/MO on the left, 7D/RST on the right. RST (the
     /// monthly reset date) only exists when ChatGPT reports a real limit.
     private func codexGridColumns() -> [GridColumn] {
         let c = codexDisplay()
+        // With a real credit limit, speak credits: the 1D/7D cells are API-equivalent
+        // dollar estimates, which sit oddly beside a credit budget and have no credit equivalent.
+        if let plan = codexPlan {
+            return monthlyBudgetColumns(
+                month: budgetMonthLabel(resetsAt: plan.resetsAt),
+                percent: plan.usedPercent, color: c.monthColor,
+                used: "\(Int(plan.usedCredits.rounded())) / \(Int(plan.limitCredits.rounded()))")
+        }
         return [
             GridColumn(topLabel: "1D", bottomLabel: "MO",
                        top: .text(c.day, tint: .labelColor),
@@ -464,6 +542,13 @@ final class StatusBarView: NSView {
             return [remainingRow(label: "5h", bucket: nil, now: now),
                     remainingRow(label: "Wk", bucket: nil, now: now)]
         }
+        if let spend = spendOnly {
+            let left = 100 - spend.percent
+            let month = budgetMonthLabel(resetsAt: spend.nextReset(after: now), calendar: spend.periodCalendar).capitalized
+            return [RemainingRow(label: month, remaining: left,
+                                 text: "\(left)% left",
+                                 band: band(forPercent: spend.percent))]
+        }
         var rows = [remainingRow(label: "5h", bucket: snap.session, now: now)]
         // Only surface the model-scoped week when it's what will actually stop
         // you first; otherwise the all-models week is the one that matters.
@@ -486,8 +571,8 @@ final class StatusBarView: NSView {
     private func codexRemainingRows(now: Date) -> [RemainingRow] {
         if let plan = codexPlan {
             let left = 100 - plan.usedPercent
-            return [RemainingRow(label: "Mo", remaining: left,
-                                 text: "\(left)% left · ↻\(menuBarCountdown(to: plan.resetsAt, from: now))",
+            return [RemainingRow(label: budgetMonthLabel(resetsAt: plan.resetsAt).capitalized, remaining: left,
+                                 text: "\(left)% left",
                                  band: band(forPercent: plan.usedPercent))]
         }
         guard let s = codexSummary else {
@@ -506,7 +591,7 @@ final class StatusBarView: NSView {
 
     private func remainingColor(_ band: Band?) -> NSColor {
         switch band {
-        case .ok?, nil:  return NSColor.labelColor.withAlphaComponent(0.55)
+        case .ok?, nil:  return NSColor.labelColor.withAlphaComponent(0.85)
         case .warn?:     return .systemOrange
         case .critical?: return .systemRed
         }
@@ -596,7 +681,7 @@ final class StatusBarView: NSView {
             let r = NSRect(x: x + CGFloat(i) * (Self.segW + Self.segGap), y: y, width: Self.segW, height: Self.barH)
             segments.appendRoundedRect(r, xRadius: 1, yRadius: 1)
         }
-        NSColor.labelColor.withAlphaComponent(0.15).setFill()
+        NSColor.labelColor.withAlphaComponent(0.3).setFill()
         segments.fill()
         guard let remaining, remaining > 0 else { return }
         NSGraphicsContext.saveGraphicsState()
@@ -609,7 +694,7 @@ final class StatusBarView: NSView {
     // MARK: - Center-dash style
 
     private static let dashNameFont = NSFont.systemFont(ofSize: 8, weight: .bold)
-    private static let dashTrackW: CGFloat = 112
+    private static let dashTrackW: CGFloat = 84   // 25% narrower than 112 to cut the item width
     private static let dashTrackH: CGFloat = 8
     private static let dashNameGap: CGFloat = 5
     private static let dashValueGap: CGFloat = 6
@@ -627,6 +712,9 @@ final class StatusBarView: NSView {
         let hour: Int?
         let valueText: String
         let resetsAt: Date?
+        /// false for monthly-budget rows, which show no reset (both providers reset at month
+        /// end). Distinct from `resetsAt == nil`, which means "reset unknown" and draws "↻ –".
+        var resetApplies = true
     }
 
     private func centerDashRows() -> [CenterDashRow] {
@@ -642,10 +730,13 @@ final class StatusBarView: NSView {
                     resetsAt: limits?.primaryResetsAt))
             } else if let plan = codexPlan {
                 // Monthly is the long window, so it takes the solid fill.
-                let sevenDay = codexSummary.map { formatCost($0.last7DaysCost) } ?? "–"
+                // Credits, not API-equivalent dollars: the limit is in credits, and no credit
+                // equivalent exists for the 7-day dollar estimate.
+                let used = formatTokens(Int(plan.usedCredits.rounded()))
                 rows.append(CenterDashRow(
                     name: "GPT", week: plan.usedPercent, hour: nil,
-                    valueText: "MO\(plan.usedPercent) · 7D\(sevenDay)", resetsAt: plan.resetsAt))
+                    valueText: "\(budgetMonthLabel(resetsAt: plan.resetsAt)) \(plan.usedPercent)% · \(used) cr",
+                    resetsAt: nil, resetApplies: false))
             } else if let summary = codexSummary {
                 let month = budgetFillPercent(monthCost: summary.monthToDateCost, budget: codexBudget)
                 rows.append(CenterDashRow(
@@ -657,7 +748,12 @@ final class StatusBarView: NSView {
                                           valueText: "MO– · 7D–", resetsAt: nil))
             }
         }
-        if showsClaudeColumn {
+        if showsClaudeColumn, let spend = spendOnly {
+            // Solid track = monthly budget; no five-hour dash.
+            rows.append(CenterDashRow(name: "CLD", week: spend.percent, hour: nil,
+                                      valueText: "\(budgetMonthLabel(resetsAt: spend.nextReset(after: renderDate), calendar: spend.periodCalendar)) \(spend.percent)% · \(formatCost(spend.amount(spend.usedMinor)))",
+                                      resetsAt: nil, resetApplies: false))
+        } else if showsClaudeColumn {
             let hour = isDegraded ? nil : snapshot?.session?.percent
             let week = isDegraded ? nil : snapshot?.weeklyAll?.percent
             rows.append(CenterDashRow(name: "CLD",
@@ -673,16 +769,19 @@ final class StatusBarView: NSView {
         let rows = centerDashRows()
         let nameW = rows.map { measured($0.name, font: Self.dashNameFont) }.max() ?? 0
         let valueW = rows.map { measured($0.valueText, font: Self.percentFont) }.max() ?? 0
-        let resetW = rows.map {
+        // Monthly budget rows carry no reset; the column disappears when no row has one.
+        let hasReset = rows.contains { $0.resetApplies }
+        let resetW = rows.filter(\.resetApplies).map {
             measured("↻ \(menuBarCountdown(to: $0.resetsAt, from: renderDate))", font: Self.percentFont)
         }.max() ?? 0
         return 4 + nameW + Self.dashNameGap + Self.dashTrackW + Self.dashValueGap
-            + valueW + Self.dashResetGap + resetW
+            + valueW + (hasReset ? Self.dashResetGap + resetW : 0)
     }
 
     private func drawCenterDash() {
         let rows = centerDashRows()
         guard !rows.isEmpty else { return }
+        let hasReset = rows.contains { $0.resetApplies }
         let midY = bounds.midY
         let centers: [CGFloat] = rows.count == 1
             ? [midY]
@@ -706,6 +805,7 @@ final class StatusBarView: NSView {
             let valueSize = value.size(withAttributes: valueAttrs)
             value.draw(at: NSPoint(x: valueX, y: cy - valueSize.height / 2), withAttributes: valueAttrs)
 
+            guard hasReset, row.resetApplies else { continue }
             let resetText = "↻ \(menuBarCountdown(to: row.resetsAt, from: renderDate))"
             let reset = resetText as NSString
             let resetSize = reset.size(withAttributes: valueAttrs)
@@ -713,10 +813,12 @@ final class StatusBarView: NSView {
                                    y: cy - resetSize.height / 2), withAttributes: valueAttrs)
         }
 
-        let resetX = valueX + valueW + Self.dashResetGap
-        NSColor.labelColor.withAlphaComponent(0.65).setFill()
-        NSBezierPath(rect: NSRect(x: resetX - Self.dashResetGap / 2, y: midY - 8,
-                                  width: 1, height: 16)).fill()
+        if hasReset {
+            let resetX = valueX + valueW + Self.dashResetGap
+            NSColor.labelColor.withAlphaComponent(0.65).setFill()
+            NSBezierPath(rect: NSRect(x: resetX - Self.dashResetGap / 2, y: midY - 8,
+                                      width: 1, height: 16)).fill()
+        }
     }
 
     /// Solid fill = weekly (or monthly), dashed overlay = five-hour.
@@ -730,7 +832,7 @@ final class StatusBarView: NSView {
         let track = NSRect(x: x, y: centerY - Self.dashTrackH / 2,
                            width: Self.dashTrackW, height: Self.dashTrackH)
         let radius = Self.dashTrackH / 2
-        NSColor.labelColor.withAlphaComponent(0.16).setFill()
+        NSColor.labelColor.withAlphaComponent(0.3).setFill()
         NSBezierPath(roundedRect: track, xRadius: radius, yRadius: radius).fill()
 
         let dashes = NSBezierPath()
