@@ -74,9 +74,7 @@ final class StatusBarView: NSView {
     /// Usage-based orgs have no 5-hour/weekly windows; their monthly budget stands in for
     /// them in every menu bar style. Same condition as the dropdown card.
     private var spendOnly: Spend? {
-        guard !isDegraded, let snap = snapshot, snap.session == nil, snap.weeklyAll == nil,
-              snap.weeklyScoped == nil else { return nil }
-        return snap.spend
+        isDegraded ? nil : snapshot?.spendOnly
     }
 
     // Codex column state (see CodexScanner / CodexPlanFetcher / CodexDisplayStore)

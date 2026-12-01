@@ -871,6 +871,41 @@ func testUsageBasedSpendParse() {
     expect(UsageSnapshot.parse(mixedCur.data(using: .utf8)!) == nil, "spend: used in another currency is bad_shape")
 }
 
+/// Subscription (Pro/Max) orgs must keep the rolling 5-hour and weekly views exactly as
+/// before usage-based spend support, whether or not their response also carries `spend`.
+func testSubscriptionOrgsUnaffectedBySpend() {
+    let (cal, now) = codexTestCalendar()
+    let en = Locale(identifier: "en_US")
+    let spendJSON = #""spend":{"enabled":true,"used":{"amount_minor":5,"currency":"USD","exponent":2},"limit":{"amount_minor":50,"currency":"USD","exponent":2}}"#
+
+    // Current limits[] shape, with and without spend: same buckets, never spend-only.
+    let plain = UsageSnapshot.parse(fullLiveFixture.data(using: .utf8)!)
+    let withSpend = UsageSnapshot.parse(fullLiveFixture.replacingOccurrences(of: "\"limits\"", with: "\(spendJSON),\"limits\"").data(using: .utf8)!)
+    expect(plain != nil && withSpend != nil, "subscription: parses with and without spend")
+    expectEqual(withSpend?.session, plain?.session, "subscription: 5-hour bucket unchanged by spend")
+    expectEqual(withSpend?.weeklyAll, plain?.weeklyAll, "subscription: weekly bucket unchanged by spend")
+    expectEqual(withSpend?.weeklyScoped, plain?.weeklyScoped, "subscription: scoped weekly unchanged by spend")
+    expect(plain?.spendOnly == nil && withSpend?.spendOnly == nil, "subscription: never spend-only")
+
+    // Older five_hour/seven_day shape, with spend: still the plan buckets.
+    let legacy = "{\(spendJSON),\"five_hour\":{\"utilization\":42,\"resets_at\":\"2026-08-26T22:00:00+00:00\"},\"seven_day\":{\"utilization\":17,\"resets_at\":null}}"
+    let legacySnap = UsageSnapshot.parse(legacy.data(using: .utf8)!)
+    expectEqual(legacySnap?.session?.percent, 42, "subscription legacy shape: 5-hour parsed")
+    expectEqual(legacySnap?.weeklyAll?.percent, 17, "subscription legacy shape: weekly parsed")
+    expect(legacySnap?.spendOnly == nil, "subscription legacy shape: never spend-only")
+    // Only the 5-hour window reported (weekly missing) is still a plan org.
+    let sessionOnly = UsageSnapshot(session: Bucket(percent: 9, resetsAt: nil, label: "5H"), weeklyScoped: nil, weeklyAll: nil,
+                                    spend: Spend(usedMinor: 5, limitMinor: 50, currency: "USD", exponent: 2))
+    expect(sessionOnly.spendOnly == nil, "subscription: a 5-hour bucket alone keeps the plan view")
+
+    // Dropdown card: identical Session/Weekly meters with or without spend, and no spend meter.
+    let cardPlain = claudeUsageCard(snapshot: plain, failureReason: nil, updatedAt: now, now: now, calendar: cal, locale: en)
+    let cardSpend = claudeUsageCard(snapshot: withSpend, failureReason: nil, updatedAt: now, now: now, calendar: cal, locale: en)
+    expectEqual(cardSpend, cardPlain, "subscription card: spend in the response changes nothing")
+    expect(meters(cardSpend).contains { $0.title == "Session" }, "subscription card: Session (5-hour) meter shown")
+    expect(!meters(cardSpend).contains { $0.title == "Monthly spend" }, "subscription card: no spend meter")
+}
+
 func testBudgetMonthLabel() {
     let en = Locale(identifier: "en_US")
     var utc = Calendar(identifier: .gregorian); utc.timeZone = TimeZone(identifier: "UTC")!
@@ -1042,6 +1077,7 @@ testPaceStatusWording()
 testDropdownTimeText()
 testClaudeUsageCard()
 testUsageBasedSpendParse()
+testSubscriptionOrgsUnaffectedBySpend()
 testBudgetMonthLabel()
 testUsageBasedSpendCard()
 testCodexUsageCard()

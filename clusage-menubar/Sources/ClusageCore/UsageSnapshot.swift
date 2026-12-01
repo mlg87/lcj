@@ -99,6 +99,15 @@ public struct UsageSnapshot: Equatable, Sendable {
     /// Monthly budget for usage-based orgs; nil when the org has no enabled spend limit.
     public let spend: Spend?
 
+    /// The budget to show INSTEAD of plan limits: non-nil only for a usage-based org with no
+    /// plan bucket at all. Subscription (Pro/Max) orgs always have a session or weekly bucket,
+    /// so this stays nil for them and the rolling 5-hour/weekly views are unchanged.
+    /// Single source for the dropdown card and every menu bar style.
+    public var spendOnly: Spend? {
+        guard session == nil, weeklyAll == nil, weeklyScoped == nil else { return nil }
+        return spend
+    }
+
     public init(session: Bucket?, weeklyScoped: Bucket?, weeklyAll: Bucket?, spend: Spend? = nil) {
         self.session = session
         self.weeklyScoped = weeklyScoped

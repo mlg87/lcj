@@ -317,8 +317,7 @@ public func claudeUsageCard(snapshot: UsageSnapshot?, failureReason: String?, up
     if let failureReason {
         let failure = claudeFailureText(failureReason)
         blocks.append(.callout(UsageCallout(text: failure.title, detail: failure.detail, severity: .warning)))
-    } else if let snap = snapshot, snap.session == nil, snap.weeklyAll == nil,
-              snap.weeklyScoped == nil, let spend = snap.spend {
+    } else if let spend = snapshot?.spendOnly {
         // Usage-based org: no plan windows exist, so empty Session/Weekly tracks
         // would read as missing data. Show only the monthly budget.
         blocks.append(.meter(spendMeter(spend, now: now, calendar: calendar, locale: locale)))
