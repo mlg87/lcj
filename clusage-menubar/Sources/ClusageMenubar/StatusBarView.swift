@@ -453,13 +453,19 @@ final class StatusBarView: NSView {
         return cx - Self.cellGap
     }
 
+    /// Whole dollars: cents are noise at menu bar size ("$10.6" reads as a typo for "$11").
+    /// The dropdown keeps exact amounts.
+    private func wholeDollars(_ dollars: Double) -> String {
+        String(format: "$%.0f", dollars.rounded())
+    }
+
     /// Claude's usage-based budget in dollars; same cells as Codex credits.
     private func spendGridColumns() -> [GridColumn] {
         guard let spend = spendOnly else { return [] }
         return monthlyBudgetColumns(
             month: budgetMonthLabel(resetsAt: spend.nextReset(after: renderDate), calendar: spend.periodCalendar),
             percent: spend.percent, color: fillColor(for: spend.percent),
-            used: "\(formatCost(spend.amount(spend.usedMinor))) / \(formatCost(spend.amount(spend.limitMinor)))")
+            used: "\(wholeDollars(spend.amount(spend.usedMinor))) / \(wholeDollars(spend.amount(spend.limitMinor)))")
     }
 
 
@@ -751,7 +757,7 @@ final class StatusBarView: NSView {
         if showsClaudeColumn, let spend = spendOnly {
             // Solid track = monthly budget; no five-hour dash.
             rows.append(CenterDashRow(name: "CLD", week: spend.percent, hour: nil,
-                                      valueText: "\(budgetMonthLabel(resetsAt: spend.nextReset(after: renderDate), calendar: spend.periodCalendar)) \(spend.percent)% · \(formatCost(spend.amount(spend.usedMinor)))",
+                                      valueText: "\(budgetMonthLabel(resetsAt: spend.nextReset(after: renderDate), calendar: spend.periodCalendar)) \(spend.percent)% · \(wholeDollars(spend.amount(spend.usedMinor)))",
                                       resetsAt: nil, resetApplies: false))
         } else if showsClaudeColumn {
             let hour = isDegraded ? nil : snapshot?.session?.percent
