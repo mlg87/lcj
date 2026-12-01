@@ -289,18 +289,11 @@ private func limitMeter(title: String, subtitle: String?, bucket: Bucket?,
 /// burn through the UTC month would be, and when the current rate runs out. The reset follows
 /// `Spend.nextReset`.
 private func spendMeter(_ spend: Spend, now: Date, calendar: Calendar, locale: Locale) -> UsageMeter {
-    func money(_ minor: Int) -> String {
-        let f = NumberFormatter()
-        f.locale = locale
-        f.numberStyle = .currency
-        f.currencyCode = spend.currency
-        f.minimumFractionDigits = spend.exponent
-        f.maximumFractionDigits = spend.exponent
-        return f.string(from: NSNumber(value: spend.amount(minor))) ?? "\(spend.amount(minor))"
-    }
+    func money(_ minor: Int) -> String { spend.formatted(minor, locale: locale) }
     let remaining = max(0, spend.limitMinor - spend.usedMinor)
     // Exact ratio, not the rounded percent: 99.6% of the budget gone is a different verdict from 100%.
-    let exact = Double(spend.usedMinor) / Double(spend.limitMinor) * 100
+    // Guarded like Spend.percent: Spend.init is public and accepts a zero limit.
+    let exact = spend.limitMinor > 0 ? Double(spend.usedMinor) / Double(spend.limitMinor) * 100 : 0
     let reached = spend.usedMinor >= spend.limitMinor
     let resetsAt = spend.nextReset(after: now)
     let pace = monthlyUsagePace(usedPercent: exact, resetsAt: resetsAt, now: now, calendar: spend.periodCalendar)
@@ -324,7 +317,8 @@ public func claudeUsageCard(snapshot: UsageSnapshot?, failureReason: String?, up
     if let failureReason {
         let failure = claudeFailureText(failureReason)
         blocks.append(.callout(UsageCallout(text: failure.title, detail: failure.detail, severity: .warning)))
-    } else if let snap = snapshot, snap.session == nil, snap.weeklyAll == nil, let spend = snap.spend {
+    } else if let snap = snapshot, snap.session == nil, snap.weeklyAll == nil,
+              snap.weeklyScoped == nil, let spend = snap.spend {
         // Usage-based org: no plan windows exist, so empty Session/Weekly tracks
         // would read as missing data. Show only the monthly budget.
         blocks.append(.meter(spendMeter(spend, now: now, calendar: calendar, locale: locale)))

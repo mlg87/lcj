@@ -59,17 +59,34 @@ public struct Spend: Equatable, Sendable {
     }
 
     /// The calendar the budget period is measured in (UTC month boundaries).
-    public var periodCalendar: Calendar {
-        var utc = Calendar(identifier: .gregorian)
-        utc.timeZone = TimeZone(identifier: "UTC") ?? utc.timeZone
-        return utc
-    }
+    public var periodCalendar: Calendar { utcCalendar }
 
     /// Major-unit amount (dollars) for a minor-unit count.
     public func amount(_ minor: Int) -> Double {
         Double(minor) / pow(10, Double(exponent))
     }
+
+    /// Localized amount in the budget's own currency ("€6.10"). `wholeUnits` rounds to whole
+    /// major units without grouping ("$1000") for the menu bar, where cents are noise and width
+    /// is scarce; the dropdown keeps exact amounts.
+    public func formatted(_ minor: Int, locale: Locale = .autoupdatingCurrent, wholeUnits: Bool = false) -> String {
+        let digits = wholeUnits ? 0 : max(0, exponent)
+        let f = currencyFormatters.get("\(locale.identifier)|\(currency)|\(digits)|\(wholeUnits)") {
+            let f = NumberFormatter()
+            f.locale = locale
+            f.numberStyle = .currency
+            f.currencyCode = currency
+            f.minimumFractionDigits = digits
+            f.maximumFractionDigits = digits
+            if wholeUnits { f.usesGroupingSeparator = false }
+            return f
+        }
+        let value = wholeUnits ? amount(minor).rounded() : amount(minor)
+        return f.string(from: NSNumber(value: value)) ?? "\(value)"
+    }
 }
+
+private let currencyFormatters = FormatterCache<NumberFormatter>()
 
 /// Usage buckets parsed from GET /api/organizations/{orgId}/usage.
 public struct UsageSnapshot: Equatable, Sendable {
@@ -93,8 +110,12 @@ public struct UsageSnapshot: Equatable, Sendable {
     ///
     /// Primary source: `limits[]` array, keyed by `kind`.
     /// Fallback: `five_hour`/`seven_day` top-level objects (older response shape).
-    /// nil iff session, weeklyAll AND spend are all missing after fallback — matches
-    /// clud's bad_shape policy: with no headline bar and no budget, the response is unknown.
+    /// nil iff session and weeklyAll are both missing after fallback — matches clud's
+    /// bad_shape policy: the headline bar's absence means the response is unknown.
+    /// One exception: a usage-based org (no plan keys at all: `limits` empty or absent,
+    /// `five_hour`/`seven_day` null) with an enabled `spend` parses as spend-only.
+    /// WHY require no plan keys: plan orgs can carry `spend` too, and a renamed limit
+    /// kind must still surface as bad_shape instead of silently hiding their limits.
     public static func parse(_ body: Data) -> UsageSnapshot? {
         guard let doc = try? JSONSerialization.jsonObject(with: body) as? [String: Any] else {
             return nil
@@ -137,8 +158,8 @@ public struct UsageSnapshot: Equatable, Sendable {
                 }
             }
 
-            // bad_shape: neither headline bucket nor a spend budget present
-            if session == nil && weeklyAll == nil && spend == nil { return nil }
+            // bad_shape: a non-empty limits[] means a plan org, so spend can't stand in.
+            if session == nil && weeklyAll == nil { return nil }
             return UsageSnapshot(session: session, weeklyScoped: weeklyScoped, weeklyAll: weeklyAll, spend: spend)
         }
 
@@ -160,21 +181,45 @@ public struct UsageSnapshot: Equatable, Sendable {
             weeklyAll = Bucket(percent: percent, resetsAt: resetsAt, label: "WEEK")
         }
 
-        if session == nil && weeklyAll == nil && spend == nil { return nil }
+        if session == nil && weeklyAll == nil {
+            // Plan keys present but unparseable → bad_shape, even with spend.
+            func present(_ key: String) -> Bool { doc[key] != nil && !(doc[key] is NSNull) }
+            guard let spend, !present("five_hour"), !present("seven_day") else { return nil }
+            return UsageSnapshot(session: nil, weeklyScoped: nil, weeklyAll: nil, spend: spend)
+        }
         return UsageSnapshot(session: session, weeklyScoped: nil, weeklyAll: weeklyAll, spend: spend)
     }
 
     /// `spend` is usable only when enabled and carrying both amounts with a positive limit.
+    /// `used` is expressed in `limit`'s currency and exponent; a different currency is
+    /// unusable, and a different exponent is rescaled so the two amounts compare.
     private static func parseSpend(_ raw: Any?) -> Spend? {
         guard let obj = raw as? [String: Any], (obj["enabled"] as? Bool) != false,
               let used = obj["used"] as? [String: Any],
               let limit = obj["limit"] as? [String: Any],
-              let usedMinor = (used["amount_minor"] as? NSNumber)?.intValue,
+              var usedMinor = (used["amount_minor"] as? NSNumber)?.intValue,
               let limitMinor = (limit["amount_minor"] as? NSNumber)?.intValue, limitMinor > 0,
               let currency = limit["currency"] as? String,
-              let exponent = (limit["exponent"] as? NSNumber)?.intValue
+              let exponent = (limit["exponent"] as? NSNumber)?.intValue, (0...9).contains(exponent)
         else { return nil }
+        if let usedCurrency = used["currency"] as? String, usedCurrency != currency { return nil }
+        if let usedExponent = (used["exponent"] as? NSNumber)?.intValue, usedExponent != exponent {
+            guard (0...9).contains(usedExponent),
+                  let rescaled = rescaleMinor(usedMinor, from: usedExponent, to: exponent) else { return nil }
+            usedMinor = rescaled
+        }
         return Spend(usedMinor: usedMinor, limitMinor: limitMinor, currency: currency, exponent: exponent)
+    }
+
+    /// Re-express a minor-unit amount at another exponent (61 at 1 → 610 at 2). nil on overflow.
+    private static func rescaleMinor(_ minor: Int, from: Int, to: Int) -> Int? {
+        var scale = 1
+        for _ in 0..<abs(to - from) { scale *= 10 }
+        if to > from {
+            let (v, overflow) = minor.multipliedReportingOverflow(by: scale)
+            return overflow ? nil : v
+        }
+        return Int((Double(minor) / Double(scale)).rounded())
     }
 }
 

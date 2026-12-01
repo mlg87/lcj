@@ -74,7 +74,8 @@ final class StatusBarView: NSView {
     /// Usage-based orgs have no 5-hour/weekly windows; their monthly budget stands in for
     /// them in every menu bar style. Same condition as the dropdown card.
     private var spendOnly: Spend? {
-        guard !isDegraded, let snap = snapshot, snap.session == nil, snap.weeklyAll == nil else { return nil }
+        guard !isDegraded, let snap = snapshot, snap.session == nil, snap.weeklyAll == nil,
+              snap.weeklyScoped == nil else { return nil }
         return snap.spend
     }
 
@@ -324,7 +325,7 @@ final class StatusBarView: NSView {
                  withAttributes: attrs)
     }
 
-    /// 9pt monospaced-digit value, right-aligned to rightEdge so digits line up.
+    /// 9pt monospaced-digit value, starting at leftEdge.
     private func drawLeftAlignedValue(_ value: String, tint: NSColor, leftEdge: CGFloat, centerY: CGFloat) {
         let attrs: [NSAttributedString.Key: Any] = [.font: Self.percentFont, .foregroundColor: tint]
         let str  = value as NSString
@@ -332,6 +333,7 @@ final class StatusBarView: NSView {
         str.draw(at: NSPoint(x: leftEdge, y: centerY - size.height / 2), withAttributes: attrs)
     }
 
+    /// 9pt monospaced-digit value, right-aligned to rightEdge so digits line up.
     private func drawRightAlignedValue(_ value: String, tint: NSColor, rightEdge: CGFloat, centerY: CGFloat) {
         let attrs: [NSAttributedString.Key: Any] = [
             .font: Self.percentFont,
@@ -453,29 +455,34 @@ final class StatusBarView: NSView {
         return cx - Self.cellGap
     }
 
-    /// Whole dollars: cents are noise at menu bar size ("$10.6" reads as a typo for "$11").
-    /// The dropdown keeps exact amounts.
-    private func wholeDollars(_ dollars: Double) -> String {
-        String(format: "$%.0f", dollars.rounded())
+    /// Whole units in the budget's currency: cents are noise at menu bar size ("$10.6" reads
+    /// as a typo for "$11"). The dropdown keeps exact amounts.
+    private func wholeAmount(_ spend: Spend, _ minor: Int) -> String {
+        spend.formatted(minor, wholeUnits: true)
     }
 
-    /// Claude's usage-based budget in dollars; same cells as Codex credits.
+    /// Claude's usage-based budget in its currency; same cells as Codex credits.
     private func spendGridColumns() -> [GridColumn] {
         guard let spend = spendOnly else { return [] }
         return monthlyBudgetColumns(
             month: budgetMonthLabel(resetsAt: spend.nextReset(after: renderDate), calendar: spend.periodCalendar),
             percent: spend.percent, color: fillColor(for: spend.percent),
-            used: "\(wholeDollars(spend.amount(spend.usedMinor))) / \(wholeDollars(spend.amount(spend.limitMinor)))")
+            used: "\(wholeAmount(spend, spend.usedMinor)) / \(wholeAmount(spend, spend.limitMinor))")
     }
 
-
-    /// Monthly budget as one column: month gauge over "USED x / limit". No reset or LEFT cell:
-    /// the limit makes what is left readable, and both providers reset at month end (UTC) with
-    /// the exact time in the dropdown, so extra cells would only cost menu bar width.
-    private func monthlyBudgetColumns(month: String, percent: Int, color: NSColor, used: String) -> [GridColumn] {
-        [GridColumn(topLabel: month, bottomLabel: "USED",
-                    top: .gauge(percent: percent, text: "\(percent)%", color: color),
-                    bottom: .text(used, tint: .labelColor), leading: true)]
+    /// Monthly budget as one column: month gauge over "USED x / limit". No LEFT cell: the limit
+    /// makes what is left readable. The reset cell (`reset`) appears only when the period is not
+    /// a calendar month, since then the month label can't say when it rolls over.
+    private func monthlyBudgetColumns(month: String, percent: Int, color: NSColor, used: String,
+                                      reset: String? = nil) -> [GridColumn] {
+        var cols = [GridColumn(topLabel: month, bottomLabel: "USED",
+                               top: .gauge(percent: percent, text: "\(percent)%", color: color),
+                               bottom: .text(used, tint: .labelColor), leading: true)]
+        if let reset {
+            cols.append(GridColumn(topLabel: "RST", bottomLabel: "",
+                                   top: .text(reset, tint: .labelColor), bottom: .empty))
+        }
+        return cols
     }
 
     /// The Codex 2×2 block: 1D/MO on the left, 7D/RST on the right. RST (the
@@ -485,10 +492,13 @@ final class StatusBarView: NSView {
         // With a real credit limit, speak credits: the 1D/7D cells are API-equivalent
         // dollar estimates, which sit oddly beside a credit budget and have no credit equivalent.
         if let plan = codexPlan {
+            // `reset_at` is whatever ChatGPT sends (a workspace can reset on its billing day),
+            // so keep the reset date unless it is a UTC calendar-month boundary.
             return monthlyBudgetColumns(
                 month: budgetMonthLabel(resetsAt: plan.resetsAt),
                 percent: plan.usedPercent, color: c.monthColor,
-                used: "\(Int(plan.usedCredits.rounded())) / \(Int(plan.limitCredits.rounded()))")
+                used: "\(Int(plan.usedCredits.rounded())) / \(Int(plan.limitCredits.rounded()))",
+                reset: isMonthBoundaryReset(plan.resetsAt) ? nil : (c.monthReset ?? "–"))
         }
         return [
             GridColumn(topLabel: "1D", bottomLabel: "MO",
@@ -577,8 +587,11 @@ final class StatusBarView: NSView {
     private func codexRemainingRows(now: Date) -> [RemainingRow] {
         if let plan = codexPlan {
             let left = 100 - plan.usedPercent
+            // Countdown only when the month label can't imply the reset (see codexGridColumns).
+            let reset = isMonthBoundaryReset(plan.resetsAt)
+                ? "" : " · ↻\(menuBarCountdown(to: plan.resetsAt, from: now))"
             return [RemainingRow(label: budgetMonthLabel(resetsAt: plan.resetsAt).capitalized, remaining: left,
-                                 text: "\(left)% left",
+                                 text: "\(left)% left\(reset)",
                                  band: band(forPercent: plan.usedPercent))]
         }
         guard let s = codexSummary else {
@@ -718,8 +731,8 @@ final class StatusBarView: NSView {
         let hour: Int?
         let valueText: String
         let resetsAt: Date?
-        /// false for monthly-budget rows, which show no reset (both providers reset at month
-        /// end). Distinct from `resetsAt == nil`, which means "reset unknown" and draws "↻ –".
+        /// false for monthly-budget rows that reset at a UTC month boundary: the month label
+        /// already says when. Distinct from `resetsAt == nil`, which means "reset unknown" and draws "↻ –".
         var resetApplies = true
     }
 
@@ -742,7 +755,7 @@ final class StatusBarView: NSView {
                 rows.append(CenterDashRow(
                     name: "GPT", week: plan.usedPercent, hour: nil,
                     valueText: "\(budgetMonthLabel(resetsAt: plan.resetsAt)) \(plan.usedPercent)% · \(used) cr",
-                    resetsAt: nil, resetApplies: false))
+                    resetsAt: plan.resetsAt, resetApplies: !isMonthBoundaryReset(plan.resetsAt)))
             } else if let summary = codexSummary {
                 let month = budgetFillPercent(monthCost: summary.monthToDateCost, budget: codexBudget)
                 rows.append(CenterDashRow(
@@ -757,7 +770,7 @@ final class StatusBarView: NSView {
         if showsClaudeColumn, let spend = spendOnly {
             // Solid track = monthly budget; no five-hour dash.
             rows.append(CenterDashRow(name: "CLD", week: spend.percent, hour: nil,
-                                      valueText: "\(budgetMonthLabel(resetsAt: spend.nextReset(after: renderDate), calendar: spend.periodCalendar)) \(spend.percent)% · \(wholeDollars(spend.amount(spend.usedMinor)))",
+                                      valueText: "\(budgetMonthLabel(resetsAt: spend.nextReset(after: renderDate), calendar: spend.periodCalendar)) \(spend.percent)% · \(wholeAmount(spend, spend.usedMinor))",
                                       resetsAt: nil, resetApplies: false))
         } else if showsClaudeColumn {
             let hour = isDegraded ? nil : snapshot?.session?.percent

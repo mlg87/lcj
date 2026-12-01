@@ -853,6 +853,22 @@ func testUsageBasedSpendParse() {
     let both = fullLiveFixture.replacingOccurrences(of: "\"limits\"", with:
         #""spend":{"enabled":true,"used":{"amount_minor":5,"currency":"USD","exponent":2},"limit":{"amount_minor":50,"currency":"USD","exponent":2}},"limits""#)
     expectEqual(UsageSnapshot.parse(both.data(using: .utf8)!)?.session?.percent, 9, "usage-based: plan buckets unaffected by spend")
+
+    // A plan org whose limits[] no longer parses stays bad_shape even when spend is present,
+    // so the error surfaces instead of a spend-only view hiding its limits.
+    let spendJSON = #""spend":{"enabled":true,"used":{"amount_minor":5,"currency":"USD","exponent":2},"limit":{"amount_minor":50,"currency":"USD","exponent":2}}"#
+    let renamedKinds = "{\(spendJSON),\"limits\":[{\"kind\":\"renamed\",\"percent\":9}]}"
+    expect(UsageSnapshot.parse(renamedKinds.data(using: .utf8)!) == nil, "plan org: unknown limit kinds + spend is bad_shape")
+    let weeklyScopedOnly = "{\(spendJSON),\"limits\":[{\"kind\":\"weekly_scoped\",\"percent\":90,\"model\":\"fable\"}]}"
+    expect(UsageSnapshot.parse(weeklyScopedOnly.data(using: .utf8)!) == nil, "plan org: weekly_scoped-only + spend is bad_shape")
+    let movedFiveHour = "{\(spendJSON),\"limits\":[],\"five_hour\":{\"pct\":9}}"
+    expect(UsageSnapshot.parse(movedFiveHour.data(using: .utf8)!) == nil, "plan org: unparseable five_hour + spend is bad_shape")
+
+    // used is rescaled to limit's exponent; a different currency is unusable.
+    let mixedExp = #"{"limits":[],"spend":{"enabled":true,"used":{"amount_minor":61,"currency":"USD","exponent":1},"limit":{"amount_minor":100000,"currency":"USD","exponent":2}}}"#
+    expectEqual(UsageSnapshot.parse(mixedExp.data(using: .utf8)!)?.spend?.usedMinor, 610, "spend: used rescaled to limit exponent")
+    let mixedCur = #"{"limits":[],"spend":{"enabled":true,"used":{"amount_minor":61,"currency":"EUR","exponent":2},"limit":{"amount_minor":100000,"currency":"USD","exponent":2}}}"#
+    expect(UsageSnapshot.parse(mixedCur.data(using: .utf8)!) == nil, "spend: used in another currency is bad_shape")
 }
 
 func testBudgetMonthLabel() {
@@ -863,10 +879,22 @@ func testBudgetMonthLabel() {
                 "DEC", "month label: reset at 00:00 UTC on Jan 1 closes December")
     expectEqual(budgetMonthLabel(resetsAt: parseResetDate("2026-12-01T00:00:00+00:00"), calendar: utc, locale: en),
                 "NOV", "month label: Dec 1 reset closes November")
-    var denver = Calendar(identifier: .gregorian); denver.timeZone = TimeZone(identifier: "America/Denver")!
-    expectEqual(budgetMonthLabel(resetsAt: parseResetDate("2026-12-31T17:00:00-07:00"), calendar: denver, locale: en),
-                "DEC", "month label: local-calendar reset on Dec 31 evening")
     expectEqual(budgetMonthLabel(resetsAt: nil, calendar: utc, locale: en), "MO", "month label: unknown reset falls back to MO")
+
+    // ChatGPT's reset_at lands one second past UTC midnight (1788220801 = 2026-09-01T00:00:01Z).
+    let codexReset = Date(timeIntervalSince1970: 1_788_220_801)
+    expectEqual(budgetMonthLabel(resetsAt: codexReset, locale: en), "AUG",
+                "month label: a reset at 00:00:01 UTC on Sep 1 still closes August")
+    expect(isMonthBoundaryReset(codexReset), "month boundary: a second past midnight still counts")
+    // The default is UTC, whatever the local zone: Sep 1 00:00:01 UTC is already Sep 1 in Berlin.
+    expectEqual(budgetMonthLabel(resetsAt: codexReset, locale: en), budgetMonthLabel(resetsAt: codexReset, calendar: utc, locale: en),
+                "month label: defaults to the UTC calendar")
+
+    // A billing-anniversary reset is not a calendar month: no month name, and no boundary.
+    let midMonth = parseResetDate("2026-09-15T00:00:00+00:00")
+    expect(!isMonthBoundaryReset(midMonth), "month boundary: the 15th is not one")
+    expectEqual(budgetMonthLabel(resetsAt: midMonth, locale: en), "MO", "month label: mid-month reset falls back to MO")
+    expect(!isMonthBoundaryReset(nil), "month boundary: unknown reset is not one")
 }
 
 func testUsageBasedSpendCard() {
@@ -897,6 +925,25 @@ func testUsageBasedSpendCard() {
                               spend: Spend(usedMinor: 100_000, limitMinor: 100_000, currency: "USD", exponent: 2))
     expectEqual(meters(claudeUsageCard(snapshot: spent, failureReason: nil, updatedAt: now, now: now, calendar: cal, locale: en)).first?.status,
                 UsageStatusText("Limit reached", .critical), "spend card: budget exhausted")
+
+    // A zero limit (Spend.init accepts one) must not divide by zero in the pace verdict.
+    let zero = UsageSnapshot(session: nil, weeklyScoped: nil, weeklyAll: nil,
+                             spend: Spend(usedMinor: 0, limitMinor: 0, currency: "USD", exponent: 2))
+    let z = meters(claudeUsageCard(snapshot: zero, failureReason: nil, updatedAt: now, now: now, calendar: cal, locale: en))
+    expect(z.first?.status?.text.hasPrefix("Runs out") != true, "spend card: zero limit gives no run-out projection")
+
+    // A model-scoped weekly limit keeps the plan card rather than the spend-only view.
+    let scoped = UsageSnapshot(session: nil, weeklyScoped: Bucket(percent: 90, resetsAt: nil, label: "FABLE"), weeklyAll: nil,
+                               spend: Spend(usedMinor: 5, limitMinor: 50, currency: "USD", exponent: 2))
+    expect(meters(claudeUsageCard(snapshot: scoped, failureReason: nil, updatedAt: now, now: now, calendar: cal, locale: en))
+        .contains { $0.title == "Monthly spend" } == false, "spend card: weekly_scoped limit is not hidden behind spend")
+
+    // Amounts use the budget's own currency, in the dropdown and the menu bar.
+    let eur = Spend(usedMinor: 610, limitMinor: 100_000, currency: "EUR", exponent: 2)
+    expectEqual(eur.formatted(610, locale: en), "€6.10", "spend format: EUR symbol")
+    expectEqual(eur.formatted(100_000, locale: en, wholeUnits: true), "€1000", "spend format: whole units, no grouping")
+    let usd = Spend(usedMinor: 1060, limitMinor: 100_000, currency: "USD", exponent: 2)
+    expectEqual(usd.formatted(1060, locale: en, wholeUnits: true), "$11", "spend format: whole units round")
 }
 
 func testCodexUsageCard() {
