@@ -5,6 +5,25 @@ All notable changes to clusage-menubar.
 Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 Versioning: [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.8.0](https://github.com/mlg87/lcj/compare/clusage-menubar-v0.7.0...clusage-menubar-v0.8.0) (2026-12-01)
+
+
+### Features
+
+* **clusage-menubar:** menu bar monthly budgets, provider glyphs, readable labels ([b909aa0](https://github.com/mlg87/lcj/commit/b909aa00a437700bbdc9ee9ed7eb3e21159147de))
+* **clusage-menubar:** move preferences into a Settings submenu ([2bb61b6](https://github.com/mlg87/lcj/commit/2bb61b698b9db8d64a3e9d01c2894821d85f3696))
+* **clusage-menubar:** redesign the dropdown, add Center Dash layout and a Settings submenu ([d3a8c2e](https://github.com/mlg87/lcj/commit/d3a8c2e87bdbe137ef6baa5c27f3ce8ec096e0fa))
+* **clusage-menubar:** show monthly spend for usage-based Claude orgs ([c369382](https://github.com/mlg87/lcj/commit/c369382d8163e768bae0b9b4a62573c6c68e2564))
+
+
+### Bug Fixes
+
+* **clusage-menubar:** address review findings on usage-based spend ([4bcf4d2](https://github.com/mlg87/lcj/commit/4bcf4d293d6100b000394c26626b9ce61ffcca78))
+* **clusage-menubar:** address review findings on usage-based spend ([#45](https://github.com/mlg87/lcj/issues/45)) ([055febc](https://github.com/mlg87/lcj/commit/055febc0e866e966a7723a5cc6b6185c76389438))
+* **clusage-menubar:** package the binary swift build just produced ([844efa4](https://github.com/mlg87/lcj/commit/844efa47b120e95e0abe6808f9da0c5035f96484))
+* **clusage-menubar:** package the binary swift build just produced ([f4265d7](https://github.com/mlg87/lcj/commit/f4265d7b615854621690e2e7aec9f00c14993c47))
+* **clusage-menubar:** round menu bar spend to whole dollars ([3f67894](https://github.com/mlg87/lcj/commit/3f6789419a1e60b9a1dd852fd0f00128f6171eb6))
+
 ## [0.7.0](https://github.com/mlg87/lcj/compare/clusage-menubar-v0.6.0...clusage-menubar-v0.7.0) (2026-09-14)
 
 
