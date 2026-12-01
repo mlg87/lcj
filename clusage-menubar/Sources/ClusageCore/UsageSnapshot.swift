@@ -24,7 +24,54 @@ public struct Bucket: Equatable, Sendable {
     }
 }
 
-/// Three usage buckets parsed from GET /api/organizations/{orgId}/usage.
+/// Monthly spend against a budget, from the `spend` object.
+///
+/// WHY this exists: usage-based (API-billed) orgs have no 5-hour/weekly plan
+/// limits — every plan bucket is null and `limits` is empty — so `spend` is the
+/// only usage signal the endpoint returns for them.
+public struct Spend: Equatable, Sendable {
+    /// Minor currency units (cents for USD): amount = minor / 10^exponent.
+    public let usedMinor: Int
+    public let limitMinor: Int
+    public let currency: String
+    public let exponent: Int
+
+    public init(usedMinor: Int, limitMinor: Int, currency: String, exponent: Int) {
+        self.usedMinor = usedMinor
+        self.limitMinor = limitMinor
+        self.currency = currency
+        self.exponent = exponent
+    }
+
+    /// 0–100, rounded from the exact ratio rather than trusting the API's own `percent`.
+    public var percent: Int {
+        guard limitMinor > 0 else { return 0 }
+        return clampPercent(Int((Double(usedMinor) / Double(limitMinor) * 100).rounded()))
+    }
+
+    /// Next budget reset: 00:00 UTC on the 1st of the next calendar month.
+    ///
+    /// WHY an assumption: the usage response carries no reset field. Anthropic's Spend Limits
+    /// API docs state "monthly spend resets at 00:00 UTC on the first of each calendar month";
+    /// we apply that to this endpoint's `spend` object, which reports the same budget.
+    public func nextReset(after now: Date) -> Date? {
+        startOfNextMonth(after: now, calendar: periodCalendar)
+    }
+
+    /// The calendar the budget period is measured in (UTC month boundaries).
+    public var periodCalendar: Calendar {
+        var utc = Calendar(identifier: .gregorian)
+        utc.timeZone = TimeZone(identifier: "UTC") ?? utc.timeZone
+        return utc
+    }
+
+    /// Major-unit amount (dollars) for a minor-unit count.
+    public func amount(_ minor: Int) -> Double {
+        Double(minor) / pow(10, Double(exponent))
+    }
+}
+
+/// Usage buckets parsed from GET /api/organizations/{orgId}/usage.
 public struct UsageSnapshot: Equatable, Sendable {
     /// limits[kind=="session"] or five_hour fallback.
     public let session: Bucket?
@@ -32,23 +79,27 @@ public struct UsageSnapshot: Equatable, Sendable {
     public let weeklyScoped: Bucket?
     /// limits[kind=="weekly_all"] or seven_day fallback.
     public let weeklyAll: Bucket?
+    /// Monthly budget for usage-based orgs; nil when the org has no enabled spend limit.
+    public let spend: Spend?
 
-    public init(session: Bucket?, weeklyScoped: Bucket?, weeklyAll: Bucket?) {
+    public init(session: Bucket?, weeklyScoped: Bucket?, weeklyAll: Bucket?, spend: Spend? = nil) {
         self.session = session
         self.weeklyScoped = weeklyScoped
         self.weeklyAll = weeklyAll
+        self.spend = spend
     }
 
     /// Parse the raw response body. Returns nil on bad_shape.
     ///
     /// Primary source: `limits[]` array, keyed by `kind`.
     /// Fallback: `five_hour`/`seven_day` top-level objects (older response shape).
-    /// nil iff BOTH session and weeklyAll are missing after fallback — matches clud's
-    /// bad_shape policy: the headline bar's absence means the response is unknown.
+    /// nil iff session, weeklyAll AND spend are all missing after fallback — matches
+    /// clud's bad_shape policy: with no headline bar and no budget, the response is unknown.
     public static func parse(_ body: Data) -> UsageSnapshot? {
         guard let doc = try? JSONSerialization.jsonObject(with: body) as? [String: Any] else {
             return nil
         }
+        let spend = parseSpend(doc["spend"])
 
         // -- Primary: limits[] --
         if let limits = doc["limits"] as? [[String: Any]], !limits.isEmpty {
@@ -86,9 +137,9 @@ public struct UsageSnapshot: Equatable, Sendable {
                 }
             }
 
-            // bad_shape: neither headline bucket present
-            if session == nil && weeklyAll == nil { return nil }
-            return UsageSnapshot(session: session, weeklyScoped: weeklyScoped, weeklyAll: weeklyAll)
+            // bad_shape: neither headline bucket nor a spend budget present
+            if session == nil && weeklyAll == nil && spend == nil { return nil }
+            return UsageSnapshot(session: session, weeklyScoped: weeklyScoped, weeklyAll: weeklyAll, spend: spend)
         }
 
         // -- Fallback: five_hour / seven_day top-level objects --
@@ -109,8 +160,21 @@ public struct UsageSnapshot: Equatable, Sendable {
             weeklyAll = Bucket(percent: percent, resetsAt: resetsAt, label: "WEEK")
         }
 
-        if session == nil && weeklyAll == nil { return nil }
-        return UsageSnapshot(session: session, weeklyScoped: nil, weeklyAll: weeklyAll)
+        if session == nil && weeklyAll == nil && spend == nil { return nil }
+        return UsageSnapshot(session: session, weeklyScoped: nil, weeklyAll: weeklyAll, spend: spend)
+    }
+
+    /// `spend` is usable only when enabled and carrying both amounts with a positive limit.
+    private static func parseSpend(_ raw: Any?) -> Spend? {
+        guard let obj = raw as? [String: Any], (obj["enabled"] as? Bool) != false,
+              let used = obj["used"] as? [String: Any],
+              let limit = obj["limit"] as? [String: Any],
+              let usedMinor = (used["amount_minor"] as? NSNumber)?.intValue,
+              let limitMinor = (limit["amount_minor"] as? NSNumber)?.intValue, limitMinor > 0,
+              let currency = limit["currency"] as? String,
+              let exponent = (limit["exponent"] as? NSNumber)?.intValue
+        else { return nil }
+        return Spend(usedMinor: usedMinor, limitMinor: limitMinor, currency: currency, exponent: exponent)
     }
 }
 

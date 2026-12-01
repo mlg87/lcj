@@ -91,6 +91,21 @@ public func menuBarCountdown(to date: Date?, from now: Date = Date()) -> String 
     return "\(minutes)m"
 }
 
+/// Short uppercase name of the month a budget period covers ("DEC"), taken from the
+/// instant it resets. The reset belongs to the NEXT period, so the label is read one
+/// second earlier: a reset at 00:00 on Jan 1 closes December. "MO" when the reset is unknown.
+public func budgetMonthLabel(resetsAt: Date?, calendar: Calendar = .current,
+                             locale: Locale = .autoupdatingCurrent) -> String {
+    guard let resetsAt else { return "MO" }
+    let fmt = DateFormatter()
+    fmt.locale = locale
+    fmt.calendar = calendar
+    fmt.timeZone = calendar.timeZone
+    fmt.setLocalizedDateFormatFromTemplate("MMM")
+    return fmt.string(from: resetsAt.addingTimeInterval(-1))
+        .trimmingCharacters(in: CharacterSet(charactersIn: ".")).uppercased()
+}
+
 /// Local midnight at the start of the next calendar month — when a
 /// month-to-date budget "resets". nil only if the calendar math fails.
 public func startOfNextMonth(after now: Date, calendar: Calendar = .current) -> Date? {

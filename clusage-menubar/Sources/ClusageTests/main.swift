@@ -56,6 +56,21 @@ let fallbackFixture = """
 """
 
 
+/// Usage-based (API-billed) enterprise org, captured 2026-11-30: every plan bucket is
+/// null and `limits` is empty; the monthly budget lives only in `spend`.
+let usageBasedFixture = """
+{
+  "five_hour": null, "seven_day": null, "seven_day_opus": null, "seven_day_sonnet": null,
+  "extra_usage": {"is_enabled": true, "monthly_limit": 100000, "used_credits": 610.0, "utilization": 0.61, "currency": "USD"},
+  "limits": [],
+  "spend": {
+    "used":  {"amount_minor": 610,    "currency": "USD", "exponent": 2},
+    "limit": {"amount_minor": 100000, "currency": "USD", "exponent": 2},
+    "percent": 1, "severity": "normal", "enabled": true, "disabled_reason": null
+  }
+}
+"""
+
 // MARK: - Tests: UsageSnapshot.parse
 
 func testFullLiveFixture() {
@@ -807,6 +822,83 @@ func testClaudeUsageCard() {
     expectEqual(waiting.blocks, [.note("Waiting for first fetch…")], "claude card: waiting note")
 }
 
+func testUsageBasedSpendParse() {
+    let snap = UsageSnapshot.parse(usageBasedFixture.data(using: .utf8)!)
+    expect(snap != nil, "usage-based fixture: parse must not be bad_shape")
+    guard let snap else { return }
+    expect(snap.session == nil && snap.weeklyAll == nil, "usage-based: no plan buckets")
+    expectEqual(snap.spend, Spend(usedMinor: 610, limitMinor: 100_000, currency: "USD", exponent: 2),
+                "usage-based: spend parsed from spend.used / spend.limit")
+    expectEqual(snap.spend?.percent, 1, "usage-based: 0.61% rounds to 1")
+
+    // Documented reset: 00:00 UTC on the 1st of the next calendar month.
+    let mid = parseResetDate("2026-12-01T10:00:00+00:00")!
+    expectEqual(snap.spend?.nextReset(after: mid), parseResetDate("2027-01-01T00:00:00+00:00"),
+                "spend reset: mid-month rolls to the 1st of next month, UTC")
+    let lastMinute = parseResetDate("2026-12-31T23:59:00+00:00")!
+    expectEqual(snap.spend?.nextReset(after: lastMinute), parseResetDate("2027-01-01T00:00:00+00:00"),
+                "spend reset: last minute of the month")
+    // 2026-12-01 03:00 UTC is still Nov 30 in Denver; the reset must follow UTC, not local time.
+    let denverEvening = parseResetDate("2026-12-01T03:00:00+00:00")!
+    expectEqual(snap.spend?.nextReset(after: denverEvening), parseResetDate("2027-01-01T00:00:00+00:00"),
+                "spend reset: month boundary is UTC regardless of local time zone")
+
+    // Disabled spend or a missing limit is not a usable budget → still bad_shape.
+    let disabled = #"{"limits":[],"spend":{"enabled":false,"used":{"amount_minor":1,"currency":"USD","exponent":2},"limit":{"amount_minor":100,"currency":"USD","exponent":2}}}"#
+    expect(UsageSnapshot.parse(disabled.data(using: .utf8)!) == nil, "usage-based: disabled spend is bad_shape")
+    let noLimit = #"{"limits":[],"spend":{"enabled":true,"used":{"amount_minor":1,"currency":"USD","exponent":2},"limit":null}}"#
+    expect(UsageSnapshot.parse(noLimit.data(using: .utf8)!) == nil, "usage-based: spend without a limit is bad_shape")
+
+    // Plan buckets still win when present; spend rides along without hiding them.
+    let both = fullLiveFixture.replacingOccurrences(of: "\"limits\"", with:
+        #""spend":{"enabled":true,"used":{"amount_minor":5,"currency":"USD","exponent":2},"limit":{"amount_minor":50,"currency":"USD","exponent":2}},"limits""#)
+    expectEqual(UsageSnapshot.parse(both.data(using: .utf8)!)?.session?.percent, 9, "usage-based: plan buckets unaffected by spend")
+}
+
+func testBudgetMonthLabel() {
+    let en = Locale(identifier: "en_US")
+    var utc = Calendar(identifier: .gregorian); utc.timeZone = TimeZone(identifier: "UTC")!
+    // The label names the period that is ending, so the reset instant itself belongs to the next month.
+    expectEqual(budgetMonthLabel(resetsAt: parseResetDate("2027-01-01T00:00:00+00:00"), calendar: utc, locale: en),
+                "DEC", "month label: reset at 00:00 UTC on Jan 1 closes December")
+    expectEqual(budgetMonthLabel(resetsAt: parseResetDate("2026-12-01T00:00:00+00:00"), calendar: utc, locale: en),
+                "NOV", "month label: Dec 1 reset closes November")
+    var denver = Calendar(identifier: .gregorian); denver.timeZone = TimeZone(identifier: "America/Denver")!
+    expectEqual(budgetMonthLabel(resetsAt: parseResetDate("2026-12-31T17:00:00-07:00"), calendar: denver, locale: en),
+                "DEC", "month label: local-calendar reset on Dec 31 evening")
+    expectEqual(budgetMonthLabel(resetsAt: nil, calendar: utc, locale: en), "MO", "month label: unknown reset falls back to MO")
+}
+
+func testUsageBasedSpendCard() {
+    let (cal, now) = codexTestCalendar()
+    let en = Locale(identifier: "en_US")
+    let snap = UsageSnapshot.parse(usageBasedFixture.data(using: .utf8)!)
+    let card = claudeUsageCard(snapshot: snap, failureReason: nil, updatedAt: now, now: now, calendar: cal, locale: en)
+    let m = meters(card)
+    expectEqual(m.count, 1, "spend card: one meter, no empty Session/Weekly tracks")
+    expectEqual(m.first?.title, "Monthly spend", "spend card: title")
+    expectEqual(m.first?.valueText, "$6.10 of $1,000.00", "spend card: used of limit")
+    expectEqual(m.first?.fillPercent, 1, "spend card: fill percent")
+    expectEqual(m.first?.subtitle, "$993.90 remaining", "spend card: remaining")
+    expect(m.first?.detail.hasPrefix("Resets in") == true, "spend card: reset countdown line, like the other meters")
+    expectEqual(m.first?.severity, .normal, "spend card: low usage is normal")
+    // now = Aug 26 20:00 UTC: 620h of the 744h August window (UTC) have passed → marker at 83.3%.
+    expect(abs((m.first?.paceMarkerPercent ?? 0) - 620.0 / 744.0 * 100) < 1e-6, "spend card: pace marker at elapsed share of the UTC month")
+    expectEqual(m.first?.status, UsageStatusText("83% in reserve", .normal), "spend card: 0.61% used vs 83.3% expected")
+
+    let over = UsageSnapshot(session: nil, weeklyScoped: nil, weeklyAll: nil,
+                             spend: Spend(usedMinor: 95_000, limitMinor: 100_000, currency: "USD", exponent: 2))
+    let hot = meters(claudeUsageCard(snapshot: over, failureReason: nil, updatedAt: now, now: now, calendar: cal, locale: en))
+    expectEqual(hot.first?.severity, .critical, "spend card: 95% is critical")
+    // 95% used at 83.3% of the month → projected 114%, so the run-out verdict applies.
+    expectEqual(hot.first?.status?.severity, .warning, "spend card: ahead of pace is a warning")
+    expect(hot.first?.status?.text.hasPrefix("Runs out in") == true, "spend card: ahead of pace says when it runs out")
+    let spent = UsageSnapshot(session: nil, weeklyScoped: nil, weeklyAll: nil,
+                              spend: Spend(usedMinor: 100_000, limitMinor: 100_000, currency: "USD", exponent: 2))
+    expectEqual(meters(claudeUsageCard(snapshot: spent, failureReason: nil, updatedAt: now, now: now, calendar: cal, locale: en)).first?.status,
+                UsageStatusText("Limit reached", .critical), "spend card: budget exhausted")
+}
+
 func testCodexUsageCard() {
     let (cal, now) = codexTestCalendar()   // 2026-08-26 14:00 Denver
     let en = Locale(identifier: "en_US")
@@ -902,6 +994,9 @@ testUsagePace()
 testPaceStatusWording()
 testDropdownTimeText()
 testClaudeUsageCard()
+testUsageBasedSpendParse()
+testBudgetMonthLabel()
+testUsageBasedSpendCard()
 testCodexUsageCard()
 
 if failures == 0 {

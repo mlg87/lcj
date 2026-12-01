@@ -285,6 +285,34 @@ private func limitMeter(title: String, subtitle: String?, bucket: Bucket?,
                            limitReached: b.percent >= 100, now: now))
 }
 
+/// Monthly spend against the org budget, paced like the Codex monthly credits: where an even
+/// burn through the UTC month would be, and when the current rate runs out. The reset follows
+/// `Spend.nextReset`.
+private func spendMeter(_ spend: Spend, now: Date, calendar: Calendar, locale: Locale) -> UsageMeter {
+    func money(_ minor: Int) -> String {
+        let f = NumberFormatter()
+        f.locale = locale
+        f.numberStyle = .currency
+        f.currencyCode = spend.currency
+        f.minimumFractionDigits = spend.exponent
+        f.maximumFractionDigits = spend.exponent
+        return f.string(from: NSNumber(value: spend.amount(minor))) ?? "\(spend.amount(minor))"
+    }
+    let remaining = max(0, spend.limitMinor - spend.usedMinor)
+    // Exact ratio, not the rounded percent: 99.6% of the budget gone is a different verdict from 100%.
+    let exact = Double(spend.usedMinor) / Double(spend.limitMinor) * 100
+    let reached = spend.usedMinor >= spend.limitMinor
+    let resetsAt = spend.nextReset(after: now)
+    let pace = monthlyUsagePace(usedPercent: exact, resetsAt: resetsAt, now: now, calendar: spend.periodCalendar)
+    return UsageMeter(
+        title: "Monthly spend", subtitle: "\(money(remaining)) remaining",
+        valueText: "\(money(spend.usedMinor)) of \(money(spend.limitMinor))",
+        fillPercent: spend.percent, severity: UsageSeverity(band(forPercent: spend.percent)),
+        paceMarkerPercent: pace?.expectedPercent,
+        detail: resetSentence(resetsAt, now: now, calendar: calendar, locale: locale),
+        status: paceStatus(pace: pace, usedPercent: exact, limitReached: reached, now: now))
+}
+
 // MARK: - Claude card
 
 /// The Claude card. `failureReason` wins over `snapshot` (the fetcher never
@@ -296,6 +324,10 @@ public func claudeUsageCard(snapshot: UsageSnapshot?, failureReason: String?, up
     if let failureReason {
         let failure = claudeFailureText(failureReason)
         blocks.append(.callout(UsageCallout(text: failure.title, detail: failure.detail, severity: .warning)))
+    } else if let snap = snapshot, snap.session == nil, snap.weeklyAll == nil, let spend = snap.spend {
+        // Usage-based org: no plan windows exist, so empty Session/Weekly tracks
+        // would read as missing data. Show only the monthly budget.
+        blocks.append(.meter(spendMeter(spend, now: now, calendar: calendar, locale: locale)))
     } else if let snap = snapshot {
         blocks.append(.meter(limitMeter(title: "Session", subtitle: "5-hour", bucket: snap.session,
                                         windowLength: UsageWindow.fiveHours, now: now,
