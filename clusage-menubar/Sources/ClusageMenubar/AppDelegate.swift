@@ -259,6 +259,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let showCodexSection = visibility.codex && CodexScanner.isCodexInstalled()
         let showClaudeSection = visibility.claude || !showCodexSection
         let now = Date()
+        // The working-days setting only means something when a monthly budget is on screen.
+        let showWorkingDays = (showClaudeSection && hasClaudeSpendBudget) || (showCodexSection && hasCodexCreditLimit)
 
         if showClaudeSection {
             addView(MenuCardView(card: claudeCard(now: now)), to: menu)
@@ -276,7 +278,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         if showCodexSection { addOpenURLItem(to: menu, title: "Open Codex Usage", url: Self.codexUsageURL) }
         // Settings shares this section rather than Quit's: macOS 26 gives Quit
         // an automatic icon, and an icon indents every item in its section.
-        addSettingsItem(to: menu, showClaude: showClaudeSection, showCodex: showCodexSection)
+        addSettingsItem(to: menu, showClaude: showClaudeSection, showCodex: showCodexSection,
+                        showWorkingDays: showWorkingDays)
         menu.addItem(.separator())
         addQuitItem(to: menu)
     }
@@ -286,13 +289,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     /// rows at the top level pushed the menu toward the height of a laptop
     /// screen. Each group keeps its own submenu, so every path is unchanged
     /// apart from the Settings prefix (Settings → Menu Bar Layout → …).
-    private func addSettingsItem(to menu: NSMenu, showClaude: Bool, showCodex: Bool) {
+    private func addSettingsItem(to menu: NSMenu, showClaude: Bool, showCodex: Bool, showWorkingDays: Bool) {
         let parent = NSMenuItem(title: "Settings", action: nil, keyEquivalent: "")
         let submenu = NSMenu()
         addRefreshIntervalItem(to: submenu)
         addMenuBarLayoutItem(to: submenu)
         addShowInMenuBarItem(to: submenu)
         if showCodex { addCodexColumnItem(to: submenu) }
+        if showWorkingDays { addWorkingDaysItem(to: submenu) }
         submenu.addItem(.separator())
         if showClaude { addSetCookieItem(to: submenu) }
         addLaunchAtLoginItem(to: submenu)
@@ -323,7 +327,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private func claudeCard(now: Date) -> UsageCard {
         switch latestState {
         case .ok(let snap, let updatedAt)?:
-            return claudeUsageCard(snapshot: snap, failureReason: nil, updatedAt: updatedAt, now: now)
+            return claudeUsageCard(snapshot: snap, failureReason: nil, updatedAt: updatedAt, now: now,
+                                   workingDays: WorkingDaysStore.load())
         case .degraded(let reason, let updatedAt)?:
             return claudeUsageCard(snapshot: nil, failureReason: reason, updatedAt: updatedAt, now: now)
         case nil:
@@ -351,7 +356,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         return codexUsageCard(summary: summary, scanFailed: scanFailed, plan: plan,
                               planFailureReason: planFailure, budget: CodexBudgetStore.load(),
-                              updatedAt: updatedAt, now: now)
+                              updatedAt: updatedAt, now: now, workingDays: WorkingDaysStore.load())
     }
 
     private func addOpenURLItem(to menu: NSMenu, title: String, url: URL) {
@@ -523,6 +528,38 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         CodexBudgetStore.save(Double(sender.tag))
         statusView.codexBudget = Double(sender.tag)
         redraw()
+    }
+
+    // MARK: Working days
+
+    /// A usage-based Claude org: the snapshot is only a monthly spend budget.
+    private var hasClaudeSpendBudget: Bool {
+        if case .ok(let snap, _)? = latestState { return snap.spendOnly != nil }
+        return false
+    }
+
+    /// Codex reports a monthly credit limit (ChatGPT spend control).
+    private var hasCodexCreditLimit: Bool {
+        if case .ok? = latestPlanState { return true }
+        return false
+    }
+
+    /// Optional pace by working days, off by default. One view holds the on/off switch and the
+    /// month grid so toggling never closes the menu; the cards use the choices the next time
+    /// the menu opens.
+    private func addWorkingDaysItem(to menu: NSMenu) {
+        let parent = NSMenuItem(title: "Working Days", action: nil, keyEquivalent: "")
+        let submenu = NSMenu()
+        let settings = WorkingDaysStore.load()
+
+        let grid = WorkingDaysGridView(settings: settings, now: Date()) { updated in
+            WorkingDaysStore.save(updated)
+        }
+        let item = NSMenuItem()
+        item.view = grid
+        submenu.addItem(item)
+        parent.submenu = submenu
+        menu.addItem(parent)
     }
 
     // MARK: Cookie

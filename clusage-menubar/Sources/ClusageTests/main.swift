@@ -981,6 +981,123 @@ func testUsageBasedSpendCard() {
     expectEqual(usd.formatted(1060, locale: en, wholeUnits: true), "$11", "spend format: whole units round")
 }
 
+// MARK: - Working days
+
+func testWorkingDays() {
+    var cal = Calendar(identifier: .gregorian)
+    cal.timeZone = TimeZone(identifier: "UTC")!
+    cal.locale = Locale(identifier: "en_US")
+    cal.firstWeekday = 1
+    func at(_ day: Int, _ hour: Int = 0) -> Date {
+        cal.date(from: DateComponents(year: 2026, month: 12, day: day, hour: hour))!
+    }
+    let reset = cal.date(from: DateComponents(year: 2027, month: 1, day: 1, second: 1))!   // 00:00:01 UTC, like ChatGPT
+
+    // Dec 2026 starts on a Tuesday: 23 weekdays.
+    let plain = WorkingSchedule(year: 2026, month: 12)
+    expectEqual(plain.workingDayCount(calendar: cal), 23, "working days: all weekdays by default")
+    expectEqual(plain.daysInMonth(calendar: cal), 31, "working days: days in month")
+    expectEqual(plain.weekColumn(of: 1, calendar: cal), 2, "working days: Tuesday is the third column of a Sunday-first week")
+    expect(!plain.isWorking(5, calendar: cal) && plain.isWorking(7, calendar: cal), "working days: Saturday off, Monday on")
+    // PTO Dec 24–31 is six weekdays; a weekend day worked adds one.
+    let pto = WorkingSchedule(year: 2026, month: 12, toggled: [24, 25, 28, 29, 30, 31])
+    expectEqual(pto.workingDayCount(calendar: cal), 17, "working days: PTO removes its weekdays")
+    expectEqual(WorkingSchedule(year: 2026, month: 12, toggled: [5]).workingDayCount(calendar: cal), 24,
+                "working days: a worked Saturday adds a day")
+
+    // Elapsed: Dec 1–4 and 7 done, half of Tue Dec 8.
+    expect(abs(plain.workingDaysElapsed(at: at(8, 12), calendar: cal) - 5.5) < 1e-9, "elapsed: finished days plus half of today")
+    // Weekends add nothing: Saturday noon is the same as Friday night.
+    expect(abs(plain.workingDaysElapsed(at: at(5, 12), calendar: cal) - 4) < 1e-9, "elapsed: weekend does not advance pace")
+
+    // Pace over the whole month: 5.5 of 23.
+    let pace = workingDayPace(usedPercent: 0, schedule: plain, resetsAt: reset, now: at(8, 12), calendar: cal)
+    expect(abs((pace?.expectedPercent ?? 0) - 5.5 / 23 * 100) < 1e-9, "pace: expected percent is working-day share")
+    // 40% used after 5.5 days → 7.27%/day, 8.25 more days: 0.5 today, Dec 9–11, 14–17, and 0.75 of Dec 18.
+    let hot = workingDayPace(usedPercent: 40, schedule: plain, resetsAt: reset, now: at(8, 12), calendar: cal)
+    expectEqual(hot?.runsOutAt, at(18, 18), "pace: run-out skips the weekend")
+    // The same burn with Dec 14–15 off lands two working days later.
+    let off = WorkingSchedule(year: 2026, month: 12, toggled: [14, 15])
+    expectEqual(workingDayPace(usedPercent: 40, schedule: off, resetsAt: reset, now: at(8, 12), calendar: cal)?.runsOutAt,
+                at(22, 18), "pace: run-out skips days off")
+    // Mid-month days off: Dec 10–11 off, now Dec 15 00:00 → Dec 1–4, 7–9, 14 worked = 8 of 21.
+    let mid = WorkingSchedule(year: 2026, month: 12, toggled: [10, 11])
+    expect(abs((workingDayPace(usedPercent: 0, schedule: mid, resetsAt: reset, now: at(15), calendar: cal)?.expectedPercent ?? 0)
+               - 8.0 / 21 * 100) < 1e-9, "pace: a mid-month day off moves today's expected usage")
+    // Too early (under 3% of working days) hides the projection; past the reset gives none.
+    expect(workingDayPace(usedPercent: 5, schedule: plain, resetsAt: reset, now: at(1, 6), calendar: cal)?.projectedPercent == nil,
+           "pace: no projection in the first hours")
+    expect(workingDayPace(usedPercent: 5, schedule: plain, resetsAt: reset, now: reset, calendar: cal) == nil, "pace: none after the reset")
+    let none = WorkingSchedule(year: 2026, month: 12, toggled: Set(1...31).subtracting([5, 6, 12, 13, 19, 20, 26, 27]))
+    expectEqual(none.workingDayCount(calendar: cal), 0, "working days: every day off")
+    expect(workingDayPace(usedPercent: 5, schedule: none, resetsAt: reset, now: at(8), calendar: cal) == nil,
+           "pace: no working days means no pace")
+
+    // Local day vs UTC reset: in Los Angeles the Jan 1 00:00 UTC reset falls at 16:00 on
+    // Dec 31, so the last working day is only 16 hours long and nothing may run out after it.
+    var la = Calendar(identifier: .gregorian)
+    la.timeZone = TimeZone(identifier: "America/Los_Angeles")!
+    let laNoon = la.date(from: DateComponents(year: 2026, month: 12, day: 31, hour: 12))!
+    let edge = WorkingSchedule(year: 2026, month: 12, toggled: [])
+    let laPace = workingDayPace(usedPercent: 98, schedule: edge, resetsAt: reset, now: laNoon, calendar: la)
+    expect(laPace?.runsOutAt.map { $0 < reset } ?? true, "pace: a run-out never lands after the reset (local day cut by the UTC reset)")
+    // Window is Nov 30 16:00 → Dec 31 16:00 local: 22 working days + 16h of Dec 31 → clipped share 2/3.
+    let laWindow = utcCalendar.date(from: DateComponents(year: 2026, month: 12, day: 1))!..<reset
+    expect(abs(edge.workingDays(in: laWindow, calendar: la) - (22 + 16.0 / 24)) < 1e-4, "working days: the last local day counts its share of the window")
+
+    // Settings: disabled by default, month taken from the reset, toggles round-trip.
+    expect(WorkingDaysSettings.disabled.schedule(budgetResetsAt: reset) == nil, "settings: off by default")
+    var settings = WorkingDaysSettings(enabled: true)
+    expectEqual(settings.schedule(budgetResetsAt: reset)?.month, 12, "settings: a Jan 1 reset closes December")
+    expectEqual(settings.schedule(budgetResetsAt: reset)?.year, 2026, "settings: and its year")
+    expect(settings.schedule(budgetResetsAt: at(15)) == nil, "settings: a mid-month reset is not a calendar month")
+    expect(settings.schedule(budgetResetsAt: nil) == nil, "settings: unknown reset")
+    settings = settings.toggling(day: 24, year: 2026, month: 12)
+    expectEqual(settings.toggled(year: 2026, month: 12), [24], "settings: toggle adds the day")
+    expectEqual(settings.toggling(day: 24, year: 2026, month: 12).toggledByMonth.isEmpty, true, "settings: toggling back clears the month")
+    expectEqual(settings.resetting(year: 2026, month: 12).toggledByMonth.isEmpty, true, "settings: reset to weekdays")
+    let many = WorkingDaysSettings(enabled: true, toggledByMonth: ["2026-09": [1], "2026-11": [2], "2026-12": [3], "2027-01": [4]])
+    expectEqual(Set(many.pruned(keepingFromYear: 2026, month: 12).toggledByMonth.keys), ["2026-11", "2026-12", "2027-01"],
+                "settings: keeps last month and later")
+    expectEqual(Set(many.pruned(keepingFromYear: 2027, month: 1).toggledByMonth.keys), ["2026-12", "2027-01"],
+                "settings: pruning crosses the year")
+    expectEqual(WorkingDaysSettings.budgetMonth(containing: reset).month, 1, "settings: the grid month is the UTC budget month")
+}
+
+func testWorkingDaysCards() {
+    let (cal, now) = codexTestCalendar()   // Wed 2026-08-26 14:00 Denver; Aug 2026 has 21 weekdays
+    let en = Locale(identifier: "en_US")
+    let snap = UsageSnapshot.parse(usageBasedFixture.data(using: .utf8)!)
+    func spendPace(_ days: WorkingDaysSettings) -> Double? {
+        meters(claudeUsageCard(snapshot: snap, failureReason: nil, updatedAt: now, now: now, calendar: cal, locale: en,
+                               workingDays: days)).first?.paceMarkerPercent
+    }
+    // Off: the calendar-month pace, as before (620 of 744 UTC hours).
+    expect(abs((spendPace(.disabled) ?? 0) - 620.0 / 744.0 * 100) < 1e-6, "working-days card: disabled keeps calendar pace")
+    // On: 17 finished weekdays plus 14/24 of today. The UTC reset is 18:00 on Mon Aug 31
+    // Denver time, so that last day counts 18/24 and the month has 20.75 working days.
+    let elapsed = 17.0 + 14.0 / 24.0
+    expect(abs((spendPace(WorkingDaysSettings(enabled: true)) ?? 0) - elapsed / 20.75 * 100) < 1e-6,
+           "working-days card: Claude spend paces by working days")
+    // Aug 27, 28 and 31 off: 18 working days, so the same elapsed time is further along.
+    let trimmed = WorkingDaysSettings(enabled: true, toggledByMonth: ["2026-08": [27, 28, 31]])
+    expect(abs((spendPace(trimmed) ?? 0) - elapsed / 18 * 100) < 1e-6, "working-days card: days off shrink the month")
+
+    // Codex credits: a calendar-month reset follows the same setting, any other reset ignores it.
+    func creditPace(resetsAt: Date, _ days: WorkingDaysSettings) -> Double? {
+        let plan = CodexPlanUsage(limitCredits: 4300, usedCredits: 100, remainingCredits: 4200, usedPercent: 2,
+                                  resetsAt: resetsAt, reached: false)
+        return meters(codexUsageCard(summary: nil, scanFailed: false, plan: plan, planFailureReason: nil, budget: 100,
+                                     updatedAt: now, now: now, calendar: cal, locale: en, workingDays: days))
+            .first { $0.title == "Monthly credits" }?.paceMarkerPercent
+    }
+    let monthEnd = Date(timeIntervalSince1970: 1788220801)   // 2026-09-01T00:00:01Z, as ChatGPT reports it
+    expect(abs((creditPace(resetsAt: monthEnd, trimmed) ?? 0) - elapsed / 18 * 100) < 1e-6, "working-days card: Codex credits use it too")
+    let midMonth = cal.date(byAdding: .day, value: 5, to: now)!
+    expectEqual(creditPace(resetsAt: midMonth, trimmed), creditPace(resetsAt: midMonth, .disabled),
+                "working-days card: a non-calendar reset is unchanged")
+}
+
 func testCodexUsageCard() {
     let (cal, now) = codexTestCalendar()   // 2026-08-26 14:00 Denver
     let en = Locale(identifier: "en_US")
@@ -1080,6 +1197,8 @@ testUsageBasedSpendParse()
 testSubscriptionOrgsUnaffectedBySpend()
 testBudgetMonthLabel()
 testUsageBasedSpendCard()
+testWorkingDays()
+testWorkingDaysCards()
 testCodexUsageCard()
 
 if failures == 0 {
