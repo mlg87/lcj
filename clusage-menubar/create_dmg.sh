@@ -5,6 +5,8 @@
 # Optional env vars:
 #   SKIP_DMG_LAYOUT    — set to any value to skip the Finder AppleScript icon-layout
 #                        step (used on headless CI where no Finder session exists).
+#   CODESIGN_IDENTITY  — signs the finished DMG when set to a real identity
+#                        (default: ad-hoc "-", DMG left unsigned).
 
 set -euo pipefail
 
@@ -85,7 +87,18 @@ hdiutil convert "${DMG_NAME%.dmg}_rw.dmg" \
 rm -f "${DMG_NAME%.dmg}_rw.dmg"
 rm -rf "$TEMP_DIR"
 
+# Sign the image itself when a real identity is supplied, so Gatekeeper attributes
+# the download to the developer and notarize.sh can staple a ticket to it.
+CODESIGN_IDENTITY="${CODESIGN_IDENTITY:--}"
+if [[ "$CODESIGN_IDENTITY" != "-" ]]; then
+    codesign --sign "$CODESIGN_IDENTITY" --timestamp "$DMG_NAME"
+fi
+
 echo ""
-echo "==> Created: ${DMG_NAME} (ad-hoc signed, not notarized)"
-echo "    Browser-downloaded DMGs hit Gatekeeper (quarantine xattr)."
-echo "    Prefer install.sh — curl/tar downloads carry no quarantine."
+if [[ "$CODESIGN_IDENTITY" != "-" ]]; then
+    echo "==> Created: ${DMG_NAME} (signed by ${CODESIGN_IDENTITY}; run ./notarize.sh next)"
+else
+    echo "==> Created: ${DMG_NAME} (ad-hoc signed, not notarized)"
+    echo "    Browser-downloaded DMGs hit Gatekeeper (quarantine xattr)."
+    echo "    Prefer install.sh — curl/tar downloads carry no quarantine."
+fi
