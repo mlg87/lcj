@@ -28,6 +28,14 @@
     <key>CFBundleIconFile</key>
     <string>ClusageMenubar</string>
 
+    <!-- Sparkle. The release workflow attaches appcast.xml to every release and marks
+         it latest, so the latest release's asset is always the newest feed.
+         SUPublicEDKey is the public half of the SPARKLE_ED_PRIVATE_KEY repo secret. -->
+    <key>SUFeedURL</key>
+    <string>https://github.com/mlg87/lcj/releases/latest/download/appcast.xml</string>
+    <key>SUPublicEDKey</key>
+    <string>SHY1ZbrT3cB2SbsJpKV3WAAOvXSeFH3809iHB7G2HlM=</string>
+
     <!-- Version placeholders — build.sh overwrites both from the VERSION file via PlistBuddy -->
     <key>CFBundleShortVersionString</key>
     <string>0.0.0</string>

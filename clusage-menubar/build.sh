@@ -22,6 +22,7 @@ APP_DIR="build/${APP_NAME}.app"
 CONTENTS="${APP_DIR}/Contents"
 MACOS="${CONTENTS}/MacOS"
 RESOURCES="${CONTENTS}/Resources"
+FRAMEWORKS="${CONTENTS}/Frameworks"
 ARCHS="${ARCHS:-arm64 x86_64}"
 
 CODESIGN_IDENTITY="${CODESIGN_IDENTITY:--}"
@@ -62,7 +63,7 @@ done
 # -- Assemble app bundle --
 echo "--> Assembling ${APP_DIR}"
 rm -rf "$APP_DIR"
-mkdir -p "$MACOS" "$RESOURCES"
+mkdir -p "$MACOS" "$RESOURCES" "$FRAMEWORKS"
 
 # Produce universal binary (or copy single-arch if only one arch built)
 if [[ ${#BINARY_PATHS[@]} -eq 1 ]]; then
@@ -86,6 +87,26 @@ if [[ -f "${APP_NAME}.icns" ]]; then
     cp "${APP_NAME}.icns" "${RESOURCES}/${APP_NAME}.icns"
 fi
 
+# -- Embed Sparkle --
+# From SwiftPM's extracted binary artifact rather than a build-products directory:
+# its location is the same for every arch and build system, and the slice is universal.
+SPARKLE_XCFRAMEWORK="$(find .build/artifacts -type d -name Sparkle.xcframework -print -quit 2>/dev/null)"
+if [[ -z "$SPARKLE_XCFRAMEWORK" ]]; then
+    echo "ERROR: Sparkle.xcframework not found under .build/artifacts" >&2
+    exit 1
+fi
+# ditto keeps the framework's Versions/Current symlinks; a flattened framework cannot be signed.
+ditto "${SPARKLE_XCFRAMEWORK}/macos-arm64_x86_64/Sparkle.framework" "${FRAMEWORKS}/Sparkle.framework"
+
+# The binary must look for Sparkle inside the bundle (Package.swift adds this rpath).
+# Without it the app dies in dyld at launch, which nothing later in a release notices.
+# No pipe into grep -q: see the SIGPIPE note in the arch loop above.
+LOAD_COMMANDS="$(otool -l "${MACOS}/${APP_NAME}")"
+if [[ "$LOAD_COMMANDS" != *"@executable_path/../Frameworks"* ]]; then
+    echo "ERROR: ${MACOS}/${APP_NAME} has no @executable_path/../Frameworks rpath" >&2
+    exit 1
+fi
+
 chmod 755 "${MACOS}/${APP_NAME}"
 
 # -- Remove signing detritus (reference's hard-won lesson) --
@@ -95,15 +116,26 @@ xattr -cr "$APP_DIR" 2>/dev/null || true
 find "$APP_DIR" -name "._*" -delete 2>/dev/null || true
 find "$APP_DIR" -name ".DS_Store" -delete 2>/dev/null || true
 
-# -- Code sign --
+# -- Code sign, inside out --
+# WHY not --deep: Sparkle's helpers need individual signatures (Downloader.xpc keeps
+# its own entitlements), and the notary service checks every nested code object.
+# Order and flags: https://sparkle-project.org/documentation/sandboxing/#code-signing
+SIGN_FLAGS=(--force --sign "$CODESIGN_IDENTITY")
 if [[ "$CODESIGN_IDENTITY" != "-" ]]; then
-    # Hardened runtime only makes sense with a real identity (required for notarization).
-    codesign --force --deep --sign "$CODESIGN_IDENTITY" --options runtime --timestamp "$APP_DIR"
-else
-    codesign --force --deep --sign "$CODESIGN_IDENTITY" "$APP_DIR"
+    # Hardened runtime and a secure timestamp are both required for notarization.
+    # Ad-hoc builds skip the runtime: its library validation would refuse to load
+    # an ad-hoc-signed framework.
+    SIGN_FLAGS+=(--options runtime --timestamp)
 fi
+SPARKLE_VERSION_DIR="${FRAMEWORKS}/Sparkle.framework/Versions/B"
+codesign "${SIGN_FLAGS[@]}" "${SPARKLE_VERSION_DIR}/XPCServices/Installer.xpc"
+codesign "${SIGN_FLAGS[@]}" --preserve-metadata=entitlements "${SPARKLE_VERSION_DIR}/XPCServices/Downloader.xpc"
+codesign "${SIGN_FLAGS[@]}" "${SPARKLE_VERSION_DIR}/Autoupdate"
+codesign "${SIGN_FLAGS[@]}" "${SPARKLE_VERSION_DIR}/Updater.app"
+codesign "${SIGN_FLAGS[@]}" "${FRAMEWORKS}/Sparkle.framework"
+codesign "${SIGN_FLAGS[@]}" "$APP_DIR"
 
-codesign --verify --verbose=2 "$APP_DIR" || {
+codesign --verify --deep --strict --verbose=2 "$APP_DIR" || {
     echo "ERROR: codesign verification failed" >&2
     exit 1
 }

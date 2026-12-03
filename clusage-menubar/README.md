@@ -166,10 +166,8 @@ curl -fsSL https://raw.githubusercontent.com/mlg87/lcj/main/clusage-menubar/inst
 ```
 
 Downloads the latest release, installs to `/Applications` (or `~/Applications`
-for non-admin users), and launches it — **no Gatekeeper prompts**. WHY: macOS
-only blocks apps carrying the `com.apple.quarantine` attribute, which browsers
-set on downloads; `curl`/`tar` never set it, and the ad-hoc signature satisfies
-Apple Silicon's signed-code requirement.
+for non-admin users), and launches it — **no Gatekeeper prompts**: releases are
+signed with a Developer ID and notarized by Apple.
 
 On first launch a dialog explains how to copy your session cookie from claude.ai
 (Settings → Usage → DevTools → Network → `usage` request → `Cookie` request header).
@@ -179,12 +177,17 @@ Paste and Save; the usage bars appear within a few seconds.
 
 1. Download `ClusageMenubar-X.Y.Z.dmg` from [Releases](../../releases).
 2. Open the DMG, drag **ClusageMenubar** to Applications.
-3. **Gatekeeper blocks the first launch** — releases are ad-hoc signed, not
-   notarized (no Apple Developer Program). Either:
-   - System Settings → Privacy & Security → scroll to the block message →
-     **Open Anyway** (macOS 15 removed the right-click → Open bypass), or
-   - `xattr -d com.apple.quarantine /Applications/ClusageMenubar.app`
-4. Launch it and follow the cookie dialog as above.
+3. Launch it and follow the cookie dialog as above. The DMG is notarized, so
+   Gatekeeper opens it without an Open Anyway step.
+
+### Updates
+
+Clusage updates itself with [Sparkle](https://sparkle-project.org). On the second
+launch it asks whether to check for updates automatically; change that later with
+**Settings → Automatically Check for Updates**. **Check for Updates…** above
+**Quit Clusage** checks now. When a scheduled check finds an update, that item
+reads **Update Available (vX.Y.Z)…** until you look at it. Builds before 0.11.0
+have no updater: run the quick install once more to get it.
 
 ### Build from source
 
@@ -301,7 +304,7 @@ make dmg      # app + ./create_dmg.sh — DMG in clusage-menubar/
 | Variable | Default | Purpose |
 |---|---|---|
 | `ARCHS` | `arm64 x86_64` | Architectures to build. Set to `arm64` if x86_64 CLT build fails. |
-| `CODESIGN_IDENTITY` | `-` (ad-hoc) | `build.sh`: optional signing identity. Releases ship ad-hoc; only needed for local experiments with a real/self-signed cert. |
+| `CODESIGN_IDENTITY` | `-` (ad-hoc) | `build.sh` / `create_dmg.sh`: signing identity. Releases use `Developer ID Application`; ad-hoc builds run locally but cannot be notarized. |
 | `CLUSAGE_TARBALL` | *(unset)* | `install.sh`: path to a local `ClusageMenubar-*.tar.gz`; skips the download (script testing). |
 | `SKIP_DMG_LAYOUT` | *(unset)* | Set to any value to skip the Finder AppleScript icon-layout step (used on headless CI). |
 | `CLUSAGE_COOKIE` | *(unset)* | Overrides the stored session cookie at runtime (tests/CI). |
@@ -321,11 +324,19 @@ Never create `clusage-menubar-v*` tags/releases or edit `version.txt` by hand �
 2. release-please maintains a release PR ("chore(main): release clusage-menubar X.Y.Z")
    that accumulates merged changes, bumping `version.txt` and `CHANGELOG.md`.
 3. Merge that release PR when you want to ship. CI tags `clusage-menubar-vX.Y.Z`, builds the
-   ad-hoc-signed universal app, uploads `ClusageMenubar-X.Y.Z.dmg` and
-   `ClusageMenubar-X.Y.Z.tar.gz` (consumed by `install.sh`), and publishes the release.
+   universal app signed with the Developer ID certificate, notarizes and staples it
+   (`notarize.sh`), writes the Sparkle feed (`generate_appcast.sh`), uploads
+   `ClusageMenubar-X.Y.Z.dmg`, `ClusageMenubar-X.Y.Z.tar.gz` (consumed by `install.sh`) and
+   `appcast.xml`, and publishes the release as latest.
 
-Release builds need **no signing secrets** — artifacts are ad-hoc signed. The
-release stays a draft until both assets upload; if the job fails, fix and re-run it.
+Signing, notarization and the appcast use repository secrets (`DEVELOPER_ID_P12_*`,
+`KEYCHAIN_PASSWORD`, `NOTARY_*`, `SPARKLE_ED_PRIVATE_KEY`). The release stays a draft
+until the assets upload; if the job fails, fix and re-run it. To rehearse a release,
+`gh workflow run clusage-menubar-release.yml --ref <branch>` builds, signs and notarizes
+that branch and uploads the files as a workflow artifact without publishing.
+
+lcj's latest GitHub release must always be a clusage-menubar release: installed copies
+read their update feed from `releases/latest/download/appcast.xml`.
 ---
 
 ## Troubleshooting

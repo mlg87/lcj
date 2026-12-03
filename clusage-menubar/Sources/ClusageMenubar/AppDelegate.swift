@@ -14,6 +14,7 @@
 import AppKit
 import ClusageCore
 import ServiceManagement
+import Sparkle
 
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
@@ -41,11 +42,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     /// thread in synchronous file I/O, and can land out of order — a slow older
     /// scan overwriting latestCodexState with staler data than is on screen.
     private var scanInFlight = false
+    /// Sparkle. nil when the process has no SUFeedURL, which means it is running unbundled
+    /// (`swift run`): there SPUStandardUpdaterController reports a misconfigured updater
+    /// in an alert a few seconds after launch.
+    private var updaterController: SPUStandardUpdaterController?
+    /// Display version of an update that a scheduled check found without the user asking.
+    /// Sparkle opens that alert behind other windows for a dockless app, so the menu names it.
+    private var pendingUpdateVersion: String?
 
     // MARK: - applicationDidFinishLaunching
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         setupMainMenu()
+        setupUpdater()
         setupStatusItem()
         setupFetcher()
         setupRefreshTimer()
@@ -286,6 +295,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         addSettingsItem(to: menu, showClaude: showClaudeSection, showCodex: showCodexSection,
                         showWorkingDays: showWorkingDays)
         menu.addItem(.separator())
+        // Quit's section, not the actions above: macOS 26 gives some standard items an
+        // automatic icon, and an icon indents every item in its section.
+        addCheckForUpdatesItem(to: menu)
         addQuitItem(to: menu)
     }
 
@@ -305,6 +317,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         submenu.addItem(.separator())
         if showClaude { addSetCookieItem(to: submenu) }
         addLaunchAtLoginItem(to: submenu)
+        addAutomaticUpdateChecksItem(to: submenu)
         parent.submenu = submenu
         menu.addItem(parent)
     }
@@ -660,5 +673,68 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let item = NSMenuItem(title: "Quit Clusage", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
         item.keyEquivalentModifierMask = .command
         menu.addItem(item)
+    }
+
+    // MARK: Updates
+
+    private func setupUpdater() {
+        guard Bundle.main.object(forInfoDictionaryKey: "SUFeedURL") != nil else { return }
+        updaterController = SPUStandardUpdaterController(
+            startingUpdater: true, updaterDelegate: nil, userDriverDelegate: self)
+    }
+
+    private func addCheckForUpdatesItem(to menu: NSMenu) {
+        guard updaterController != nil else { return }
+        let title = pendingUpdateVersion.map { "Update Available (v\($0))…" } ?? "Check for Updates…"
+        let item = NSMenuItem(title: title, action: #selector(checkForUpdates(_:)), keyEquivalent: "")
+        item.target = self
+        menu.addItem(item)
+    }
+
+    @objc private func checkForUpdates(_ sender: Any?) {
+        // LSUIElement app: a status-menu click does not activate the app, so without this
+        // Sparkle's windows can open behind the frontmost app (same reason as promptForCookie).
+        NSApp.activate(ignoringOtherApps: true)
+        // Also brings an already-found update's alert to the front.
+        updaterController?.checkForUpdates(sender)
+    }
+
+    private func addAutomaticUpdateChecksItem(to menu: NSMenu) {
+        guard let updater = updaterController?.updater else { return }
+        // Menu is rebuilt on every open, so the checkmark re-reads Sparkle's own setting,
+        // which its second-launch permission prompt also writes.
+        let item = NSMenuItem(title: "Automatically Check for Updates",
+                              action: #selector(toggleAutomaticUpdateChecks), keyEquivalent: "")
+        item.state = updater.automaticallyChecksForUpdates ? .on : .off
+        item.target = self
+        menu.addItem(item)
+    }
+
+    @objc private func toggleAutomaticUpdateChecks() {
+        guard let updater = updaterController?.updater else { return }
+        updater.automaticallyChecksForUpdates.toggle()
+    }
+}
+
+// MARK: - Sparkle gentle reminders
+
+// Sparkle's delegate protocol carries no actor annotation, though Sparkle only calls it
+// on the main thread; @preconcurrency lets the main-actor AppDelegate conform.
+extension AppDelegate: @preconcurrency SPUStandardUserDriverDelegate {
+    /// Without this, Sparkle logs that a dockless app's scheduled alerts may go unnoticed.
+    var supportsGentleScheduledUpdateReminders: Bool { true }
+
+    func standardUserDriverWillHandleShowingUpdate(
+        _ handleShowingUpdate: Bool, forUpdate update: SUAppcastItem, state: SPUUserUpdateState
+    ) {
+        if !state.userInitiated { pendingUpdateVersion = update.displayVersionString }
+    }
+
+    func standardUserDriverDidReceiveUserAttention(forUpdate update: SUAppcastItem) {
+        pendingUpdateVersion = nil
+    }
+
+    func standardUserDriverWillFinishUpdateSession() {
+        pendingUpdateVersion = nil
     }
 }

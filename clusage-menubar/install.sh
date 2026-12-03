@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
-# install.sh — install ClusageMenubar with zero Gatekeeper friction.
+# install.sh — install ClusageMenubar from the latest release, no browser needed.
 #
-# WHY this exists: releases are ad-hoc signed (no Apple Developer Program, so no
-# notarization). Gatekeeper only blocks apps carrying the com.apple.quarantine
-# xattr, which browsers set on downloads — curl and tar never set it. Ad-hoc
-# signing satisfies Apple Silicon's signed-code requirement, so an app installed
-# this way launches with no prompts.
+# WHY this exists: a one-line install and reinstall. Releases are Developer ID
+# signed and notarized, so Gatekeeper accepts the app either way; curl and tar
+# also set no com.apple.quarantine xattr, so the first launch shows no
+# "downloaded from the internet" prompt. Builds before 0.11.0 have no in-app
+# updater, and this script is how they reach one.
 #
 # Usage:
 #   curl -fsSL https://raw.githubusercontent.com/mlg87/lcj/main/clusage-menubar/install.sh | bash

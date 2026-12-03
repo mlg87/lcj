@@ -22,10 +22,14 @@ install and development. Read it before working in that directory.
   release-please + CI own them.
 - To ship: merge PRs with conventional-commit messages (`fix:`/`feat:`/…) touching
   `clusage-menubar/**`, then merge the auto-maintained release PR
-  ("chore(main): release clusage-menubar X.Y.Z"). CI tags, builds an ad-hoc-signed
-  DMG + tar.gz (no Apple Developer Program or signing secrets needed), uploads them,
-  and publishes the release (draft until the assets are attached).
+  ("chore(main): release clusage-menubar X.Y.Z"). CI tags, builds a Developer
+  ID-signed, notarized DMG + tar.gz and the Sparkle appcast, uploads them, and
+  publishes the release (draft until the assets are attached).
 - `.github/workflows/clusage-menubar-release.yml` runs on every push to `main` touching
   `clusage-menubar/**`: always runs `make check`; the artifact job runs only when
-  release-please cut a new tag. Users install via `clusage-menubar/install.sh`
-  (curl/tar → no Gatekeeper quarantine) or the DMG (requires Open Anyway).
+  release-please cut a new tag (`gh workflow run … --ref <branch>` is a signed,
+  notarized dry run that publishes nothing). Users install via
+  `clusage-menubar/install.sh` or the DMG, then update in-app through Sparkle.
+- The repo's latest GitHub release must always be a clusage-menubar release: every
+  installed copy reads its update feed from `releases/latest/download/appcast.xml`.
+  Any other project that publishes releases from lcj must pass `--latest=false`.
