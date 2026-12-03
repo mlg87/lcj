@@ -1052,7 +1052,7 @@ func testWorkingDays() {
     var tokyo = Calendar(identifier: .gregorian)
     tokyo.timeZone = TimeZone(identifier: "Asia/Tokyo")!
     let tokyoWindow = utcCalendar.date(from: DateComponents(year: 2026, month: 12, day: 1))!..<reset
-    // Dec 1 is cut to 15h (09:00 → 24:00), Dec 2–31 has 22 weekdays, Jan 1 adds 9h (+1s).
+    // Dec 1 is cut to 15h (09:00 → 24:00), Dec 2–31 has 22 weekdays, Jan 1 adds 9h.
     let tokyoTotal = edge.workingDays(in: tokyoWindow, calendar: tokyo)
     expect(abs(tokyoTotal - (15.0 / 24 + 22 + 9.0 / 24)) < 1e-4, "working days: the local 1st of next month counts its share east of UTC")
     let tokyoNewYear = tokyo.date(from: DateComponents(year: 2027, month: 1, day: 1, hour: 3))!

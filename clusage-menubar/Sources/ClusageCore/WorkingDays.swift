@@ -216,8 +216,14 @@ public func workingDayPace(usedPercent: Double, schedule: WorkingSchedule, reset
     guard let resetsAt, now < resetsAt else { return nil }
     // The budget window is the UTC month ending at the reset; local days are clipped to it
     // so a run-out can never land after the reset.
+    // The end is capped at the UTC month boundary: ChatGPT reports the reset as 00:00:01, and
+    // that stray second would otherwise count as a sliver of the next local day (making a
+    // month with every day off still have "working days").
     var utcMonth = DateComponents(); utcMonth.year = schedule.year; utcMonth.month = schedule.month; utcMonth.day = 1
-    let window: Range<Date>? = utcCalendar.date(from: utcMonth).flatMap { $0 < resetsAt ? $0..<resetsAt : nil }
+    let window: Range<Date>? = utcCalendar.date(from: utcMonth).flatMap { start in
+        let end = min(resetsAt, utcCalendar.date(byAdding: .month, value: 1, to: start) ?? resetsAt)
+        return start < end ? start..<end : nil
+    }
     let total = schedule.workingDays(in: window, calendar: calendar)
     guard total > 0 else { return nil }
 
