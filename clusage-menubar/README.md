@@ -173,6 +173,15 @@ On first launch a dialog explains how to copy your session cookie from claude.ai
 (Settings → Usage → DevTools → Network → `usage` request → `Cookie` request header).
 Paste and Save; the usage bars appear within a few seconds.
 
+### Homebrew
+
+```sh
+brew trust --cask mlg87/tap/clusage-menubar   # Homebrew 7 loads third-party casks only once trusted
+brew install --cask mlg87/tap/clusage-menubar
+```
+
+The cask declares `auto_updates`, so `brew upgrade` leaves updates to the app itself.
+
 ### Download the DMG (manual)
 
 1. Download `ClusageMenubar-X.Y.Z.dmg` from [Releases](../../releases).
@@ -327,10 +336,11 @@ Never create `clusage-menubar-v*` tags/releases or edit `version.txt` by hand �
    universal app signed with the Developer ID certificate, notarizes and staples it
    (`notarize.sh`), writes the Sparkle feed (`generate_appcast.sh`), uploads
    `ClusageMenubar-X.Y.Z.dmg`, `ClusageMenubar-X.Y.Z.tar.gz` (consumed by `install.sh`) and
-   `appcast.xml`, and publishes the release as latest.
+   `appcast.xml`, publishes the release as latest, and bumps the cask in
+   [mlg87/homebrew-tap](https://github.com/mlg87/homebrew-tap) (`bump_tap_cask.sh`).
 
-Signing, notarization and the appcast use repository secrets (`DEVELOPER_ID_P12_*`,
-`KEYCHAIN_PASSWORD`, `NOTARY_*`, `SPARKLE_ED_PRIVATE_KEY`). The release stays a draft
+Signing, notarization, the appcast and the cask bump use repository secrets (`DEVELOPER_ID_P12_*`,
+`KEYCHAIN_PASSWORD`, `NOTARY_*`, `SPARKLE_ED_PRIVATE_KEY`, `TAP_DEPLOY_KEY`). The release stays a draft
 until the assets upload; if the job fails, fix and re-run it. To rehearse a release,
 `gh workflow run clusage-menubar-release.yml --ref <branch>` builds, signs and notarizes
 that branch and uploads the files as a workflow artifact without publishing.
