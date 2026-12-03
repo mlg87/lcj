@@ -13,6 +13,7 @@ cookie — paste it once, no keychain access, no API key setup.
 **Auto-refresh:** every 5 minutes by default (plus an immediate fetch on wake) — pick
 1/2/3/5/8/13 minutes via **Settings → Refresh Every** in the dropdown; the choice persists in the
 `com.mlg87.clusage-menubar` preferences domain under key `refresh_interval_minutes`.  
+**Usage-based billing:** orgs with a monthly spend budget instead of 5-hour/weekly limits are supported — see [Monthly budgets](#monthly-budgets-usage-based-billing)  
 **Providers:** show either Claude or Codex or both via **Settings → Show in Menu Bar** (keys
 `show_claude` / `codex_column_visible`) — see [Showing one provider or both](#showing-one-provider-or-both).
 
@@ -24,7 +25,8 @@ cookie — paste it once, no keychain access, no API key setup.
 `menubar_style`):
 
 - **Usage Grid** (default) — the layout above: percent *used* per limit, the 5h
-  reset time in its own `RESETS` cell, Codex costs in the third column.
+  reset time in its own `RESETS` cell, Codex costs in the third column. Each
+  provider's block starts with its logo (✻ Claude, the OpenAI blossom for Codex).
 - **Remaining Capacity** — answers "how much room is left, and when do I get
   more?" at a glance:
 
@@ -198,6 +200,68 @@ make app          # builds build/ClusageMenubar.app (no DMG)
 
 ---
 
+## Monthly budgets (usage-based billing)
+
+Orgs billed by usage (for example an Enterprise org where each person has a monthly
+dollar budget) have no 5-hour or weekly limits: the usage response contains no limit
+bars at all, only a monthly spend figure. Clusage shows that budget in the dropdown and
+in all three menu bar layouts. Orgs with 5-hour/weekly limits are unaffected.
+
+- **Claude** is shown in dollars, from the `spend` object of the usage response (amount
+  used and limit, in the budget's own currency).
+- **Codex** is shown in credits, when ChatGPT reports a monthly credit limit (the same
+  limit as the **Monthly credits** meter above).
+
+**Dropdown** — a **Monthly spend** meter (Codex: **Monthly credits**) with used against
+the limit (`$9.42 of $1,000.00`), the amount remaining, the time until reset, and the
+same pace tick and verdict as every other meter (`83% in reserve`, `Runs out in 3d 4h`).
+
+**Menu bar** — the month the budget covers is named (`DEC`), and the reset time is not
+shown because the budget resets at the end of the month; the dropdown has the exact time.
+
+| Layout | Claude | Codex |
+|---|---|---|
+| Usage Grid | gauge labelled `DEC` above `USED $9 / $1000` | gauge labelled `DEC` above `USED 0 / 4300` |
+| Remaining Capacity | `Dec ▰▰▰▰▰ 99% left` | `Dec ▰▰▰▰▰ 100% left` |
+| Center Dash | `DEC 1% · $9` | `DEC 0% · 0 cr` |
+
+With a Codex credit limit, Usage Grid and Center Dash replace the estimated `1D`/`7D`
+cost and the `RST` date with the credit gauge: those estimates come from local logs and
+have no credit equivalent. Codex without a credit limit keeps its previous layout, and
+the two providers can be in different modes at once.
+
+**When it resets.** Claude's usage response has no reset date for the spend budget. The
+reset is taken to be 00:00 UTC on the 1st of the month, as stated in the
+[Spend Limits API docs](https://platform.claude.com/docs/en/manage-claude/spend-limits-api).
+Codex's response includes its own reset, which is used as reported.
+
+### Pace by working days (optional)
+
+By default, pace measures how far through the calendar month you are. If you are away for
+part of the month, that overstates how much of the budget you can spend. Turn on
+**Settings → Working Days → Pace by Working Days** and the expected-usage tick and the
+verdicts count only the days you work.
+
+- The setting only appears while a monthly budget is on screen, and is **off** by default.
+- The submenu shows the current month as a grid. Weekdays start as working days and
+  weekend days as days off; click any day to flip it (PTO, holidays, sick days, or a
+  weekend you will work). The title shows the resulting count (`December 2026 · 17 working
+  days`). **Reset to weekdays** clears the month.
+- It applies to Claude's monthly spend and to Codex's monthly credits, whose resets
+  both fall on the 1st (UTC). A reset that is not a calendar-month boundary keeps the
+  calendar pace.
+- `Runs out in …` is a real time: it skips weekends and days off.
+- Within a working day, expected usage is spread evenly over the 24 hours. Days are local
+  dates, while the budget resets at 00:00 UTC, so the budget window starts and ends part-way
+  through a local day; those partial days (including one that falls in the neighbouring
+  local month) count as their share, using the weekday default.
+- The on/off switch (`working_days_enabled`) is global and stays on from month to month;
+  day toggles (`working_days_toggled`) are stored per month, so they never carry into the
+  next month. The dropdown cards use them the next time the menu opens.
+- Pace is a dropdown feature; the menu bar layouts do not change.
+
+---
+
 ## How auth works
 
 Clusage uses your **pasted claude.ai session cookie** — no Keychain access, no API key.
@@ -216,7 +280,8 @@ anywhere but `claude.ai`.
 The usage data comes from `GET https://claude.ai/api/organizations/<orgId>/usage` — the
 same internal API the claude.ai usage page calls. This is an **undocumented, internal
 endpoint** and may change or disappear without notice. Clusage degrades gracefully
-(shows "–" bars) whenever it becomes unavailable. Use is at your own discretion.
+(shows "–" bars) whenever it becomes unavailable. Usage-based orgs get a `spend`
+object (monthly budget) in place of the 5-hour/weekly buckets. Use is at your own discretion.
 
 ---
 
@@ -272,6 +337,10 @@ claude.ai/settings/usage and paste it into the dialog.
 **Cookie rejected or expired** — your session has expired. Log in to claude.ai again,
 then copy a fresh cookie via the same DevTools steps and paste it with
 **Settings → Set Session Cookie…**.
+
+**Unexpected API response** — the usage endpoint returned neither 5-hour/weekly limits
+nor a monthly spend budget, or its format changed. Usage-based orgs need a version with
+[Monthly budgets](#monthly-budgets-usage-based-billing) support.
 
 **No Codex column** — the column only appears when `~/.codex/sessions` (or
 `~/.codex/archived_sessions`) exists and **Settings → Show in Menu Bar → Codex** is checked.

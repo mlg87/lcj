@@ -288,7 +288,8 @@ private func limitMeter(title: String, subtitle: String?, bucket: Bucket?,
 /// Monthly spend against the org budget, paced like the Codex monthly credits: where an even
 /// burn through the UTC month would be, and when the current rate runs out. The reset follows
 /// `Spend.nextReset`.
-private func spendMeter(_ spend: Spend, now: Date, calendar: Calendar, locale: Locale) -> UsageMeter {
+private func spendMeter(_ spend: Spend, now: Date, calendar: Calendar, locale: Locale,
+                        workingDays: WorkingDaysSettings) -> UsageMeter {
     func money(_ minor: Int) -> String { spend.formatted(minor, locale: locale) }
     let remaining = max(0, spend.limitMinor - spend.usedMinor)
     // Exact ratio, not the rounded percent: 99.6% of the budget gone is a different verdict from 100%.
@@ -296,7 +297,8 @@ private func spendMeter(_ spend: Spend, now: Date, calendar: Calendar, locale: L
     let exact = spend.limitMinor > 0 ? Double(spend.usedMinor) / Double(spend.limitMinor) * 100 : 0
     let reached = spend.usedMinor >= spend.limitMinor
     let resetsAt = spend.nextReset(after: now)
-    let pace = monthlyUsagePace(usedPercent: exact, resetsAt: resetsAt, now: now, calendar: spend.periodCalendar)
+    let pace = monthlyPace(usedPercent: exact, resetsAt: resetsAt, now: now,
+                           periodCalendar: spend.periodCalendar, localCalendar: calendar, workingDays: workingDays)
     return UsageMeter(
         title: "Monthly spend", subtitle: "\(money(remaining)) remaining",
         valueText: "\(money(spend.usedMinor)) of \(money(spend.limitMinor))",
@@ -306,13 +308,26 @@ private func spendMeter(_ spend: Spend, now: Date, calendar: Calendar, locale: L
         status: paceStatus(pace: pace, usedPercent: exact, limitReached: reached, now: now))
 }
 
+/// Pace for a calendar-month budget: by working days when the user turned that on and the window
+/// is a calendar month, otherwise by elapsed calendar time. `periodCalendar` measures the window
+/// (a UTC month for Claude); `localCalendar` is where the user's working days fall.
+private func monthlyPace(usedPercent: Double, resetsAt: Date?, now: Date, periodCalendar: Calendar,
+                         localCalendar: Calendar, workingDays: WorkingDaysSettings) -> UsagePace? {
+    if let schedule = workingDays.schedule(budgetResetsAt: resetsAt) {
+        return workingDayPace(usedPercent: usedPercent, schedule: schedule, resetsAt: resetsAt,
+                              now: now, calendar: localCalendar)
+    }
+    return monthlyUsagePace(usedPercent: usedPercent, resetsAt: resetsAt, now: now, calendar: periodCalendar)
+}
+
 // MARK: - Claude card
 
 /// The Claude card. `failureReason` wins over `snapshot` (the fetcher never
 /// reports both); both nil means the first fetch hasn't landed yet.
 public func claudeUsageCard(snapshot: UsageSnapshot?, failureReason: String?, updatedAt: Date?,
                             now: Date, calendar: Calendar = .current,
-                            locale: Locale = .autoupdatingCurrent) -> UsageCard {
+                            locale: Locale = .autoupdatingCurrent,
+                            workingDays: WorkingDaysSettings = .disabled) -> UsageCard {
     var blocks: [UsageCardBlock] = []
     if let failureReason {
         let failure = claudeFailureText(failureReason)
@@ -320,7 +335,8 @@ public func claudeUsageCard(snapshot: UsageSnapshot?, failureReason: String?, up
     } else if let spend = snapshot?.spendOnly {
         // Usage-based org: no plan windows exist, so empty Session/Weekly tracks
         // would read as missing data. Show only the monthly budget.
-        blocks.append(.meter(spendMeter(spend, now: now, calendar: calendar, locale: locale)))
+        blocks.append(.meter(spendMeter(spend, now: now, calendar: calendar, locale: locale,
+                                         workingDays: workingDays)))
     } else if let snap = snapshot {
         blocks.append(.meter(limitMeter(title: "Session", subtitle: "5-hour", bucket: snap.session,
                                         windowLength: UsageWindow.fiveHours, now: now,
@@ -349,7 +365,8 @@ public func codexUsageCard(summary: CodexSummary?, scanFailed: Bool,
                            plan: CodexPlanUsage?, planFailureReason: String?,
                            budget: Double, updatedAt: Date?, now: Date,
                            calendar: Calendar = .current,
-                           locale: Locale = .autoupdatingCurrent) -> UsageCard {
+                           locale: Locale = .autoupdatingCurrent,
+                           workingDays: WorkingDaysSettings = .disabled) -> UsageCard {
     var blocks: [UsageCardBlock] = []
     let limits = summary?.limitStatus
     let hasWindows = limits?.primaryUsedPercent != nil || limits?.secondaryUsedPercent != nil
@@ -370,7 +387,8 @@ public func codexUsageCard(summary: CodexSummary?, scanFailed: Bool,
         }
     }
     if let plan {
-        blocks.append(.meter(creditsMeter(plan, now: now, calendar: calendar, locale: locale)))
+        blocks.append(.meter(creditsMeter(plan, now: now, calendar: calendar, locale: locale,
+                                           workingDays: workingDays)))
     } else if let summary, !hasWindows {
         blocks.append(.meter(budgetMeter(summary: summary, budget: budget, now: now,
                                          calendar: calendar, locale: locale)))
@@ -424,9 +442,10 @@ public func codexUsageCard(summary: CodexSummary?, scanFailed: Bool,
 /// ChatGPT spend control. Pace uses the exact credit ratio, not the rounded
 /// percent: 4,279 of 4,300 rounds to "100%" but still has hours of runway.
 private func creditsMeter(_ plan: CodexPlanUsage, now: Date, calendar: Calendar,
-                          locale: Locale) -> UsageMeter {
+                          locale: Locale, workingDays: WorkingDaysSettings) -> UsageMeter {
     let exact = plan.limitCredits > 0 ? plan.usedCredits / plan.limitCredits * 100 : Double(plan.usedPercent)
-    let pace = monthlyUsagePace(usedPercent: exact, resetsAt: plan.resetsAt, now: now, calendar: calendar)
+    let pace = monthlyPace(usedPercent: exact, resetsAt: plan.resetsAt, now: now,
+                           periodCalendar: calendar, localCalendar: calendar, workingDays: workingDays)
     let used = formatTokensLong(Int(plan.usedCredits.rounded()), locale: locale)
     let limit = formatTokensLong(Int(plan.limitCredits.rounded()), locale: locale)
     return UsageMeter(
