@@ -5,6 +5,19 @@ All notable changes to clusage-menubar.
 Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 Versioning: [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.9.0](https://github.com/mlg87/lcj/compare/clusage-menubar-v0.8.0...clusage-menubar-v0.9.0) (2026-12-03)
+
+
+### Features
+
+* **clusage-menubar:** pace monthly budgets by working days ([0762e1b](https://github.com/mlg87/lcj/commit/0762e1bcfca860571ef5ec26457be26aeb7cd828))
+
+
+### Bug Fixes
+
+* **clusage-menubar:** address review findings on working-days pace ([d24f186](https://github.com/mlg87/lcj/commit/d24f18617341d24925a5305dac5238a2bd0bc40b))
+* **clusage-menubar:** cap working-day window at the UTC month boundary ([6c6ae2c](https://github.com/mlg87/lcj/commit/6c6ae2cfbe7267979411a5911b67d0c6c80e0a54))
+
 ## [0.8.0](https://github.com/mlg87/lcj/compare/clusage-menubar-v0.7.0...clusage-menubar-v0.8.0) (2026-12-01)
 
 
