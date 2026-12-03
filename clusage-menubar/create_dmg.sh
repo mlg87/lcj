@@ -28,7 +28,9 @@ echo "==> Creating DMG: ${DMG_NAME}"
 
 rm -rf "$TEMP_DIR"
 mkdir -p "$TEMP_DIR"
-cp -r "$APP_BUNDLE" "$TEMP_DIR/"
+# ditto, not cp -r: macOS cp -r may follow symlinks, which would flatten
+# Sparkle.framework/Versions/Current and break the framework's signature.
+ditto "$APP_BUNDLE" "${TEMP_DIR}/${APP_NAME}.app"
 ln -s /Applications "$TEMP_DIR/Applications"
 
 # Remove extended attributes (can corrupt the DMG)

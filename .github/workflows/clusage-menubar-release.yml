@@ -7,8 +7,10 @@
 #      commits, bumping clusage-menubar/version.txt + CHANGELOG.md.
 #   3. Merging that release PR: release-please creates the tag
 #      clusage-menubar-v<version> + a DRAFT GitHub release, build-dmg builds
-#      the Developer ID-signed, notarized and stapled DMG + tar.gz, and
-#      publish uploads them and takes the release out of draft.
+#      the Developer ID-signed, notarized and stapled DMG + tar.gz and the
+#      Sparkle appcast, and publish uploads them, takes the release out of
+#      draft and marks it latest (installed copies read their update feed
+#      from releases/latest).
 # NEVER create clusage-menubar-v* tags or releases manually — CI owns them.
 #
 # DRY RUN: `gh workflow run clusage-menubar-release.yml --ref <branch>` signs
@@ -141,6 +143,13 @@ jobs:
           NOTARY_ISSUER_ID: ${{ secrets.NOTARY_ISSUER_ID }}
         run: ./notarize.sh
 
+      # Release only: a dry run has no CHANGELOG section for an unreleased version.
+      - name: Generate the appcast (Sparkle feed)
+        if: needs.release-please.outputs.release_created == 'true'
+        env:
+          SPARKLE_ED_PRIVATE_KEY: ${{ secrets.SPARKLE_ED_PRIVATE_KEY }}
+        run: ./generate_appcast.sh
+
       # After notarize.sh, so the tarball carries the stapled app. install.sh
       # consumes it: curl/tar downloads carry no quarantine xattr.
       - name: Create the tarball and verify it round-trips
@@ -162,6 +171,13 @@ jobs:
           path: |
             clusage-menubar/ClusageMenubar-${{ steps.version.outputs.version }}.dmg
             clusage-menubar/ClusageMenubar-${{ steps.version.outputs.version }}.tar.gz
+          if-no-files-found: error
+
+      - uses: actions/upload-artifact@v7
+        if: needs.release-please.outputs.release_created == 'true'
+        with:
+          name: clusage-menubar-appcast
+          path: clusage-menubar/build/appcast/appcast.xml
           if-no-files-found: error
 
       - name: Delete the temporary keychain
@@ -190,5 +206,6 @@ jobs:
           TAG: ${{ needs.release-please.outputs.tag_name }}
           VERSION: ${{ needs.build-dmg.outputs.version }}
         run: |
-          gh release upload "$TAG" "release/ClusageMenubar-$VERSION.dmg" "release/ClusageMenubar-$VERSION.tar.gz"
-          gh release edit "$TAG" --draft=false
+          gh release upload "$TAG" "release/ClusageMenubar-$VERSION.dmg" "release/ClusageMenubar-$VERSION.tar.gz" release/appcast.xml
+          # --latest: installed copies read releases/latest/download/appcast.xml.
+          gh release edit "$TAG" --draft=false --latest
