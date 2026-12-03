@@ -10,11 +10,14 @@
 /// same count at the end of the month does not. Dates work for past days off (sick),
 /// future ones (PTO) and mid-month holidays, and any window length.
 ///
-/// Days are local calendar dates (the days the user actually works), measured over the
-/// whole local month named by the budget period. The budget itself resets at 00:00 UTC
-/// on the 1st, which is up to a day off the local month edges; the error is a few hours
-/// at the first and last day. The pace clips each local day to the UTC window, so those
-/// partial edge days count as their share and no run-out lands after the reset.
+/// Days are local calendar dates (the days the user actually works). The budget itself
+/// resets at 00:00 UTC on the 1st, so its window starts and ends part-way through a local
+/// day: west of UTC it begins on the evening of the last local day of the previous month,
+/// east of UTC it ends on the morning of the local 1st of the next month. The pace walks
+/// every local day that overlaps the UTC window and clips each to it, so partial days at
+/// both edges count as their share and no run-out lands after the reset. Those spill-over
+/// days outside the local month use the weekday default (their toggles belong to another
+/// month's grid).
 
 import Foundation
 
@@ -149,10 +152,15 @@ public struct WorkingSchedule: Equatable, Sendable {
     /// Working days as (start, end, length) in local time, each clipped to `window` when
     /// given. The budget window is UTC and the days are local, so at the month edges a
     /// local day is only partly inside it; `length` stays the full day so a partial day
-    /// counts as its share of one.
+    /// counts as its share of one. With a window, the local days just before the 1st and
+    /// just after the last day are walked too: the UTC window can overlap either of them
+    /// (day 0 and daysInMonth + 1 normalize to those dates; they are never toggled, so they
+    /// keep the weekday default).
     private func workingIntervals(_ cal: Calendar, window: Range<Date>?) -> [(start: Date, end: Date, length: TimeInterval)] {
         var out: [(start: Date, end: Date, length: TimeInterval)] = []
-        for day in 1...max(1, daysInMonth(calendar: cal)) where isWorking(day, calendar: cal) {
+        let last = max(1, daysInMonth(calendar: cal))
+        let days = window == nil ? 1...last : 0...(last + 1)
+        for day in days where isWorking(day, calendar: cal) {
             guard let start = startOfDay(day, cal), let end = startOfDay(day + 1, cal) else { continue }
             let from = max(start, window?.lowerBound ?? start)
             let to = min(end, window?.upperBound ?? end)
@@ -189,7 +197,9 @@ public struct WorkingSchedule: Equatable, Sendable {
         for i in workingIntervals(cal, window: window) where now < i.end {
             let from = max(now, i.start)
             let available = i.end.timeIntervalSince(from) / i.length
-            if remaining < available {
+            // `<=`: a burn that exactly fills the rest of this interval runs out at its end,
+            // not at the start of the next working interval (or nil in the last one).
+            if remaining <= available {
                 return from.addingTimeInterval(remaining * i.length)
             }
             remaining -= available

@@ -1039,11 +1039,29 @@ func testWorkingDays() {
     la.timeZone = TimeZone(identifier: "America/Los_Angeles")!
     let laNoon = la.date(from: DateComponents(year: 2026, month: 12, day: 31, hour: 12))!
     let edge = WorkingSchedule(year: 2026, month: 12, toggled: [])
-    let laPace = workingDayPace(usedPercent: 98, schedule: edge, resetsAt: reset, now: laNoon, calendar: la)
-    expect(laPace?.runsOutAt.map { $0 < reset } ?? true, "pace: a run-out never lands after the reset (local day cut by the UTC reset)")
-    // Window is Nov 30 16:00 → Dec 31 16:00 local: 22 working days + 16h of Dec 31 → clipped share 2/3.
+    let laPace = workingDayPace(usedPercent: 99.5, schedule: edge, resetsAt: reset, now: laNoon, calendar: la)
+    expect(laPace?.runsOutAt != nil, "pace: 99.5% used four hours before the reset still projects a run-out")
+    expect(laPace?.runsOutAt.map { $0 < reset } ?? false, "pace: a run-out never lands after the reset (local day cut by the UTC reset)")
+    // Window is Nov 30 16:00 → Dec 31 16:00 local: 8h of Mon Nov 30 + 22 working days + 16h of Dec 31.
     let laWindow = utcCalendar.date(from: DateComponents(year: 2026, month: 12, day: 1))!..<reset
-    expect(abs(edge.workingDays(in: laWindow, calendar: la) - (22 + 16.0 / 24)) < 1e-4, "working days: the last local day counts its share of the window")
+    expect(abs(edge.workingDays(in: laWindow, calendar: la) - (8.0 / 24 + 22 + 16.0 / 24)) < 1e-4,
+           "working days: both partial local edge days count their share of the window")
+
+    // East of UTC the window ends on the local 1st of next month: in Tokyo the reset is Fri
+    // Jan 1 09:00:01, so those 9 hours still count and the month is not "done" at midnight.
+    var tokyo = Calendar(identifier: .gregorian)
+    tokyo.timeZone = TimeZone(identifier: "Asia/Tokyo")!
+    let tokyoWindow = utcCalendar.date(from: DateComponents(year: 2026, month: 12, day: 1))!..<reset
+    // Dec 1 is cut to 15h (09:00 → 24:00), Dec 2–31 has 22 weekdays, Jan 1 adds 9h (+1s).
+    let tokyoTotal = edge.workingDays(in: tokyoWindow, calendar: tokyo)
+    expect(abs(tokyoTotal - (15.0 / 24 + 22 + 9.0 / 24)) < 1e-4, "working days: the local 1st of next month counts its share east of UTC")
+    let tokyoNewYear = tokyo.date(from: DateComponents(year: 2027, month: 1, day: 1, hour: 3))!
+    let tokyoPace = workingDayPace(usedPercent: 50, schedule: edge, resetsAt: reset, now: tokyoNewYear, calendar: tokyo)
+    expect((tokyoPace?.elapsedFraction ?? 1) < 1, "pace: hours before a Tokyo reset on Jan 1 are not counted as elapsed")
+
+    // A burn that exactly fills the rest of a working day runs out at that day's end.
+    expectEqual(plain.date(afterWorkingDays: 1, from: at(31), calendar: cal), at(31) + 86400,
+                "date: an exact fit ends at the day's end, not nil or the next working day")
 
     // Settings: disabled by default, month taken from the reset, toggles round-trip.
     expect(WorkingDaysSettings.disabled.schedule(budgetResetsAt: reset) == nil, "settings: off by default")
@@ -1074,14 +1092,15 @@ func testWorkingDaysCards() {
     }
     // Off: the calendar-month pace, as before (620 of 744 UTC hours).
     expect(abs((spendPace(.disabled) ?? 0) - 620.0 / 744.0 * 100) < 1e-6, "working-days card: disabled keeps calendar pace")
-    // On: 17 finished weekdays plus 14/24 of today. The UTC reset is 18:00 on Mon Aug 31
-    // Denver time, so that last day counts 18/24 and the month has 20.75 working days.
-    let elapsed = 17.0 + 14.0 / 24.0
-    expect(abs((spendPace(WorkingDaysSettings(enabled: true)) ?? 0) - elapsed / 20.75 * 100) < 1e-6,
+    // On: the UTC window opens at 18:00 on Fri Jul 31 Denver time (6h, 0.25 of a day), then 17
+    // finished weekdays plus 14/24 of today. It closes at 18:00 on Mon Aug 31, so that last day
+    // counts 18/24 and the window holds 0.25 + 20.75 = 21 working days.
+    let elapsed = 0.25 + 17.0 + 14.0 / 24.0
+    expect(abs((spendPace(WorkingDaysSettings(enabled: true)) ?? 0) - elapsed / 21 * 100) < 1e-6,
            "working-days card: Claude spend paces by working days")
-    // Aug 27, 28 and 31 off: 18 working days, so the same elapsed time is further along.
+    // Aug 27, 28 and 31 off: 18.25 working days, so the same elapsed time is further along.
     let trimmed = WorkingDaysSettings(enabled: true, toggledByMonth: ["2026-08": [27, 28, 31]])
-    expect(abs((spendPace(trimmed) ?? 0) - elapsed / 18 * 100) < 1e-6, "working-days card: days off shrink the month")
+    expect(abs((spendPace(trimmed) ?? 0) - elapsed / 18.25 * 100) < 1e-6, "working-days card: days off shrink the month")
 
     // Codex credits: a calendar-month reset follows the same setting, any other reset ignores it.
     func creditPace(resetsAt: Date, _ days: WorkingDaysSettings) -> Double? {
@@ -1092,7 +1111,7 @@ func testWorkingDaysCards() {
             .first { $0.title == "Monthly credits" }?.paceMarkerPercent
     }
     let monthEnd = Date(timeIntervalSince1970: 1788220801)   // 2026-09-01T00:00:01Z, as ChatGPT reports it
-    expect(abs((creditPace(resetsAt: monthEnd, trimmed) ?? 0) - elapsed / 18 * 100) < 1e-6, "working-days card: Codex credits use it too")
+    expect(abs((creditPace(resetsAt: monthEnd, trimmed) ?? 0) - elapsed / 18.25 * 100) < 1e-6, "working-days card: Codex credits use it too")
     let midMonth = cal.date(byAdding: .day, value: 5, to: now)!
     expectEqual(creditPace(resetsAt: midMonth, trimmed), creditPace(resetsAt: midMonth, .disabled),
                 "working-days card: a non-calendar reset is unchanged")

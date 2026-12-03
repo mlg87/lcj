@@ -45,14 +45,22 @@ final class WorkingDaysGridView: NSView {
         let lead = schedule.weekColumn(of: 1, calendar: calendar)
         rows = (lead + daysInMonth + 6) / 7
 
+        // The budget month is a Gregorian year/month, so the title and "today" must be read
+        // in Gregorian too; a Japanese/Buddhist/Hebrew system calendar would otherwise show a
+        // different year and never match the grid.
+        var gregorian = Calendar(identifier: .gregorian)
+        gregorian.timeZone = calendar.timeZone
+        gregorian.locale = calendar.locale
+
         let fmt = DateFormatter()
+        fmt.calendar = gregorian
         fmt.locale = calendar.locale ?? .autoupdatingCurrent
         fmt.timeZone = calendar.timeZone
         fmt.setLocalizedDateFormatFromTemplate("LLLL yyyy")
         monthTitle = schedule.monthStart(calendar: calendar).map { fmt.string(from: $0) } ?? ""
 
         // "Today" only when the local date falls in the budget month shown.
-        let local = calendar.dateComponents([.year, .month, .day], from: now)
+        let local = gregorian.dateComponents([.year, .month, .day], from: now)
         todayDay = (local.year == m.year && local.month == m.month) ? local.day : nil
 
         let height = Self.toggleH + Self.titleH + Self.weekdayH + CGFloat(rows) * Self.cell + Self.footerH

@@ -27,6 +27,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var latestState: FetchState?
     private var latestCodexState: CodexScanState?
     private var latestPlanState: CodexPlanState?
+    /// Whether the last successful Claude fetch was a usage-based (spend-only) org. Kept
+    /// across degraded fetches so the Working Days setting does not vanish on a transient
+    /// error while the last budget is still on screen.
+    private var lastClaudeWasSpendOnly = false
     private var refreshTimer: Timer?
     /// Minute tick that repaints the countdowns in the Remaining and Center Dash
     /// layouts; display only.
@@ -112,6 +116,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             // Called on main thread by UsageFetcher.fetchNow().
             guard let self else { return }
             self.latestState = state
+            if case .ok(let snap, _) = state { self.lastClaudeWasSpendOnly = snap.spendOnly != nil }
             self.applyState(state)
         }
         planFetcher.onUpdate = { [weak self] state in
@@ -534,13 +539,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     /// A usage-based Claude org: the snapshot is only a monthly spend budget.
     private var hasClaudeSpendBudget: Bool {
-        if case .ok(let snap, _)? = latestState { return snap.spendOnly != nil }
-        return false
+        lastClaudeWasSpendOnly
     }
 
-    /// Codex reports a monthly credit limit (ChatGPT spend control).
+    /// Codex reports a monthly credit limit (ChatGPT spend control) that resets on a calendar
+    /// month boundary: a billing-anniversary reset keeps the calendar pace, so offering the
+    /// setting there would do nothing.
     private var hasCodexCreditLimit: Bool {
-        if case .ok? = latestPlanState { return true }
+        if case .ok(let plan, _)? = latestPlanState { return isMonthBoundaryReset(plan.resetsAt) }
         return false
     }
 

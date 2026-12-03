@@ -252,10 +252,12 @@ verdicts count only the days you work.
   calendar pace.
 - `Runs out in …` is a real time: it skips weekends and days off.
 - Within a working day, expected usage is spread evenly over the 24 hours. Days are local
-  dates, while the budget resets at 00:00 UTC, so the first and last day of the month can
-  be off by a few hours.
-- Choices are stored per month (`working_days_enabled`, `working_days_toggled`), so they
-  never carry into the next month. The dropdown cards use them the next time the menu opens.
+  dates, while the budget resets at 00:00 UTC, so the budget window starts and ends part-way
+  through a local day; those partial days (including one that falls in the neighbouring
+  local month) count as their share, using the weekday default.
+- The on/off switch (`working_days_enabled`) is global and stays on from month to month;
+  day toggles (`working_days_toggled`) are stored per month, so they never carry into the
+  next month. The dropdown cards use them the next time the menu opens.
 - Pace is a dropdown feature; the menu bar layouts do not change.
 
 ---
