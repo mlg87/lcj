@@ -5,6 +5,14 @@ All notable changes to clusage-menubar.
 Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 Versioning: [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.11.0](https://github.com/mlg87/lcj/compare/clusage-menubar-v0.10.0...clusage-menubar-v0.11.0) (2026-12-03)
+
+
+### Features
+
+* **clusage-menubar:** publish a Homebrew cask ([5323ded](https://github.com/mlg87/lcj/commit/5323dedffcf7988266b4e96c616e274f29b16cff))
+* **clusage-menubar:** update in-app with Sparkle ([00ffd15](https://github.com/mlg87/lcj/commit/00ffd158e0338d09c5897e98e09e7d04860f0f24))
+
 ## [0.10.0](https://github.com/mlg87/lcj/compare/clusage-menubar-v0.9.0...clusage-menubar-v0.10.0) (2026-12-03)
 
 
