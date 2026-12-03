@@ -5,6 +5,14 @@ All notable changes to clusage-menubar.
 Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 Versioning: [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.10.0](https://github.com/mlg87/lcj/compare/clusage-menubar-v0.9.0...clusage-menubar-v0.10.0) (2026-12-03)
+
+
+### Features
+
+* **clusage-menubar:** sign releases with Developer ID and notarize them ([5196fae](https://github.com/mlg87/lcj/commit/5196fae359947d71a9de404ac716adf41378efb0))
+* **clusage-menubar:** sign releases with Developer ID and notarize them ([1150be9](https://github.com/mlg87/lcj/commit/1150be96d3d237becc3db6f4c09726025281719e))
+
 ## [0.9.0](https://github.com/mlg87/lcj/compare/clusage-menubar-v0.8.0...clusage-menubar-v0.9.0) (2026-12-03)
 
 
