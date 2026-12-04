@@ -109,6 +109,8 @@ final class StatusBarView: NSView {
     /// Which layout to draw (MenuBarStyleStore). AppDelegate repaints every
     /// minute in .remaining and .centerDash so the countdowns stay current.
     var style: MenuBarStyle = .grid
+    /// Worst current issue (IssueCenter.worst); nil draws no badge.
+    var issueSeverity: IssueSeverity?
 
     /// Codex renders when the user wants it AND either it has data or it is the
     /// only provider selected. The data condition keeps Claude-only Macs from
@@ -159,11 +161,13 @@ final class StatusBarView: NSView {
     /// Compute the total drawing width for the current content.
     /// Called externally by AppDelegate to set statusItem.length.
     func preferredWidth() -> CGFloat {
+        let layoutWidth: CGFloat
         switch style {
-        case .grid:      return gridPreferredWidth()
-        case .remaining: return remainingPreferredWidth()
-        case .centerDash: return centerDashPreferredWidth()
+        case .grid:       layoutWidth = gridPreferredWidth()
+        case .remaining:  layoutWidth = remainingPreferredWidth()
+        case .centerDash: layoutWidth = centerDashPreferredWidth()
         }
+        return layoutWidth + (issueSeverity == nil ? 0 : Self.badgeStripW)
     }
 
     private func gridPreferredWidth() -> CGFloat {
@@ -243,7 +247,45 @@ final class StatusBarView: NSView {
             case .remaining: drawRemaining()
             case .centerDash: drawCenterDash()
             }
+            drawIssueBadge()
         }
+    }
+
+    // MARK: - Issue badge
+
+    /// The badge gets its own strip at the right edge (added to preferredWidth) so it
+    /// never overlaps text in any of the three layouts.
+    private static let badgeStripW: CGFloat = 9
+    private static let badgeSize: CGFloat = 7
+
+    /// Shape as well as colour tells the severity: a yellow triangle for a warning,
+    /// a red circle for an error, so it reads without colour vision. A thin dark
+    /// edge keeps the yellow legible on a light menu bar and the red on a dark one.
+    private func drawIssueBadge() {
+        guard let severity = issueSeverity else { return }
+        let size = Self.badgeSize
+        let center = NSPoint(x: bounds.maxX - Self.badgeStripW / 2 - 0.5, y: bounds.midY)
+        let rect = NSRect(x: center.x - size / 2, y: center.y - size / 2, width: size, height: size)
+        let path: NSBezierPath
+        let fill: NSColor
+        switch severity {
+        case .warning:
+            path = NSBezierPath()
+            path.move(to: NSPoint(x: rect.midX, y: rect.maxY))
+            path.line(to: NSPoint(x: rect.maxX, y: rect.minY))
+            path.line(to: NSPoint(x: rect.minX, y: rect.minY))
+            path.close()
+            fill = NSColor(srgbRed: 0xFA / 255, green: 0xB2 / 255, blue: 0x19 / 255, alpha: 1)
+        case .error:
+            path = NSBezierPath(ovalIn: rect)
+            fill = NSColor(srgbRed: 0xE5 / 255, green: 0x48 / 255, blue: 0x48 / 255, alpha: 1)
+        }
+        path.lineJoinStyle = .round
+        fill.setFill()
+        path.fill()
+        NSColor.black.withAlphaComponent(0.45).setStroke()
+        path.lineWidth = 0.75
+        path.stroke()
     }
 
     private func drawGrid() {

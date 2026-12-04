@@ -53,6 +53,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     /// What the last refresh attempt did, nil before the first finishes. Read by
     /// the issues framework.
     private(set) var lastPricingOutcome: PricingOutcome?
+
+    // MARK: Issues
+    /// Every lane reports here after each attempt; the menu bar badge and the
+    /// dropdown's Issues section both read it, so they cannot disagree.
+    private var issueCenter = IssueCenter()
     /// Sparkle. nil when the process has no SUFeedURL, which means it is running unbundled
     /// (`swift run`): there SPUStandardUpdaterController reports a misconfigured updater
     /// in an alert a few seconds after launch.
@@ -137,6 +142,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             guard let self else { return }
             self.latestState = state
             if case .ok(let snap, _) = state { self.lastClaudeWasSpendOnly = snap.spendOnly != nil }
+            self.reportClaude(state)
             self.applyState(state)
         }
         planFetcher.onUpdate = { [weak self] state in
@@ -147,6 +153,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             } else {
                 self.statusView.codexPlan = nil
             }
+            self.reportCodexLimit(state)
             self.redraw()
         }
     }
@@ -163,6 +170,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let visibility = ProviderVisibilityStore.load()
         if visibility.claude {
             fetcher.fetchNow()
+        } else {
+            // A hidden provider is not fetched, so its last failure would never
+            // clear; drop it rather than badge something the user turned off.
+            issueCenter.reportSuccess(.claudeUsage)
         }
         if visibility.codex && CodexScanner.isCodexInstalled() {
             // Prices are only needed for Codex costs today; start the fetch with
@@ -170,6 +181,53 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             refreshPricingIfNeeded()
             planFetcher.fetchNow()
             scanCodexNow()
+        } else {
+            issueCenter.reportSuccess(.codexLimit)
+            issueCenter.reportSuccess(.codexScan)
+            issueCenter.reportSuccess(.pricing)
+            redraw()
+        }
+    }
+
+    // MARK: Issue reporting
+
+    private func reportClaude(_ state: FetchState) {
+        switch state {
+        case .ok:
+            issueCenter.reportSuccess(.claudeUsage)
+        case .degraded(let reason, let at):
+            let text = claudeFailureText(reason)
+            // Error: a failed fetch leaves the card and menu bar with no data at all.
+            issueCenter.reportFailure(.claudeUsage, transient: isTransientFailure(reason), severity: .error,
+                                      title: text.title, detail: text.detail, now: at)
+        }
+    }
+
+    private func reportCodexLimit(_ state: CodexPlanState) {
+        switch state {
+        case .ok:
+            issueCenter.reportSuccess(.codexLimit)
+        case .degraded(let reason, let at):
+            // "No spend control on this plan" is a plan property, not a failure.
+            guard let text = codexLimitFailureText(reason) else {
+                issueCenter.reportSuccess(.codexLimit)
+                return
+            }
+            issueCenter.reportFailure(.codexLimit, transient: isTransientFailure(reason), severity: text.severity,
+                                      title: text.title, detail: text.detail, now: at)
+        }
+    }
+
+    private func reportCodexScan(_ state: CodexScanState) {
+        switch state {
+        case .ok:
+            issueCenter.reportSuccess(.codexScan)
+        case .degraded(let reason, let at):
+            let text = codexScanFailureText(reason)
+            // The scan only runs when an install exists, so a failure is a local
+            // filesystem problem that a retry will not fix by itself.
+            issueCenter.reportFailure(.codexScan, transient: false, severity: .warning,
+                                      title: text.title, detail: text.detail, now: at)
         }
     }
 
@@ -193,6 +251,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 self.pricingInFlight = false
                 self.lastPricingOutcome = outcome
                 self.adoptPriceBook(latest)
+                self.issueCenter.reportPricing(outcome, fetchedAt: self.priceBook?.fetchedAt, now: Date())
                 self.redraw()
             }
         }
@@ -247,6 +306,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     private func applyCodexState(_ state: CodexScanState) {
+        reportCodexScan(state)
         switch state {
         case .ok(let summary, _):
             statusView.codexSummary = summary
@@ -261,6 +321,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         // text and draw() renders it, so two separate Date() reads could straddle
         // a minute boundary and clip "1h" into "59m".
         statusView.renderDate = Date()
+        statusView.issueSeverity = issueCenter.worst
         statusView.needsDisplay = true
         statusItem.length = statusView.preferredWidth()
     }
@@ -333,6 +394,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         // The working-days setting only means something when a monthly budget is on screen.
         let showWorkingDays = (showClaudeSection && hasClaudeSpendBudget) || (showCodexSection && hasCodexSpendLimit)
 
+        // Above the provider cards, and only while something is wrong.
+        if let issues = issuesCard(issueCenter.issues, now: now) {
+            addView(MenuCardView(card: issues), to: menu)
+            menu.addItem(.separator())
+        }
         if showClaudeSection {
             addView(MenuCardView(card: claudeCard(now: now)), to: menu)
             // Center Dash overlays two windows on one track, so it needs a key.

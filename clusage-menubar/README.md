@@ -89,6 +89,32 @@ One drawn card per visible provider, laid out the way dedicated usage trackers
   column, session cookie, Launch at Login) one level down, so the top level is
   usage and actions.
 
+### Problems and warnings
+
+Every data source (the claude.ai usage fetch, the Codex limit fetch, the Codex
+log scan and the price download) reports its failures to one place. While any
+problem is active:
+
+- **Menu bar badge** — a small mark at the right edge of the item in all three
+  layouts: a yellow triangle for a warning, a red circle for an error (the worst
+  active problem decides which). No problems, no badge.
+- **Issues section** — at the top of the dropdown, one line per problem with what
+  to do about it and how long it has been going on. It cannot be collapsed or hidden.
+- **Warning** means degraded but still showing last-good data or estimates (a
+  failed Codex limit fetch falls back to your personal budget; prices more than 3
+  days old). **Error** means nothing usable to show (claude.ai rejected the
+  cookie, Codex sign-in expired, no prices at all).
+- **Two failures in a row** — network errors, timeouts and server (5xx) errors
+  raise a problem only on the second consecutive failed refresh, so one dropped
+  request after sleep does not light the badge. Failures you have to act on
+  (rejected cookie, missing token, an unrecognised response) show at once. A
+  successful refresh clears the problem.
+- **Prices** — cached prices are used silently for up to 3 days if the download
+  keeps failing; after that a warning appears. With no cache and a failed
+  download, "Pricing unavailable" is an error and cost figures show token counts only.
+
+A plan without a monthly spend control (Codex) is not a problem and raises nothing.
+
 ---
 
 ## Codex column

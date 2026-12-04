@@ -822,6 +822,31 @@ func testLimitsOnlyLineStillReportsLimits() {
 
 /// Defensive branches in the spend-control parser: malformed and out-of-range
 /// values must degrade rather than surface a wrong gauge.
+func testCodexPlanParseOutcome() {
+    func outcome(_ s: String) -> CodexPlanUsage.ParseOutcome { CodexPlanUsage.parseOutcome(s.data(using: .utf8)!) }
+    expectEqual(outcome(#"{"plan_type":"plus"}"#), .noSpendControl, "outcome: no spend_control key is a plan without a limit")
+    expectEqual(outcome(#"{"plan_type":"plus","spend_control":null}"#), .noSpendControl, "outcome: null spend_control is a plan without a limit")
+    expectEqual(outcome(#"{"plan_type":"plus","spend_control":{"reached":false}}"#), .noSpendControl, "outcome: no individual_limit key is a plan without a limit")
+    expectEqual(outcome(#"{"plan_type":"plus","spend_control":{"individual_limit":null}}"#), .noSpendControl, "outcome: null individual_limit is a plan without a limit")
+    expectEqual(outcome(#"{"spend_control":{"individual_limit":{"used":"1"}}}"#), .badShape, "outcome: limit missing is a changed shape")
+    expectEqual(outcome(#"{"spend_control":{"individual_limit":{"limit":"5"}}}"#), .badShape, "outcome: used missing is a changed shape")
+    expectEqual(outcome(#"{"spend_control":{"individual_limit":"4300"}}"#), .badShape, "outcome: non-dictionary limit is a changed shape")
+    expectEqual(outcome(#"{"spend_control":"x"}"#), .badShape, "outcome: non-dictionary spend_control is a changed shape")
+    expectEqual(outcome("{}"), .badShape, "outcome: an empty object is not a usage response")
+    expectEqual(outcome(#"{"error":{"message":"rate limited"}}"#), .badShape, "outcome: an error envelope is not a usage response")
+    expectEqual(outcome(#"{"spend_control":null}"#), .badShape, "outcome: no plan_type means the body is not trusted to say 'no limit'")
+    expect({ if case .parsed = outcome(#"{"spend_control":{"individual_limit":{"limit":"5","used":"1"}}}"#) { return true }; return false }(),
+           "outcome: a real limit parses even without plan_type")
+    expectEqual(outcome("not json"), .badShape, "outcome: a body that is not a JSON object is a changed shape")
+    if case .parsed(let p) = outcome(#"{"spend_control":{"individual_limit":{"limit":"10","used":"5"}}}"#) {
+        expectEqual(p.usedPercent, 50, "outcome: valid limit parses")
+    } else { expect(false, "outcome: valid limit parses") }
+    expect(CodexPlanUsage.parse(#"{"spend_control":{"individual_limit":{"used":"1"}}}"#.data(using: .utf8)!) == nil,
+           "outcome: parse() stays nil for a malformed limit")
+    expectEqual(codexLimitFailureText("bad_shape")?.severity, .warning, "outcome: bad_shape is a warning issue")
+    expect(!isTransientFailure("bad_shape"), "outcome: bad_shape raises immediately")
+}
+
 func testCodexPlanUsageDefensiveBranches() {
     // Grouped numerals are not Double-parseable; nil means "fall back to budget".
     expect(CodexPlanUsage.parse(#"{"spend_control":{"individual_limit":{"limit":"4,300","used":"100"}}}"#
@@ -1000,9 +1025,8 @@ func testClaudeUsageCard() {
     expectEqual(meters(noScoped).count, 2, "claude card: no model-scoped bucket, no third meter")
 
     let failed = claudeUsageCard(snapshot: nil, failureReason: "http_401", updatedAt: now, now: now)
-    expectEqual(failed.blocks, [.callout(UsageCallout(text: "Cookie rejected or expired",
-                                                      detail: "Paste a fresh one from claude.ai", severity: .warning))],
-                "claude card: a failed fetch is one callout with the next step")
+    expectEqual(failed.blocks, [.note("Usage unavailable")],
+                "claude card: a failed fetch is one quiet note; the cause is in the Issues section")
     let waiting = claudeUsageCard(snapshot: nil, failureReason: nil, updatedAt: nil, now: now)
     expect(waiting.freshness == nil, "claude card: no freshness before the first fetch")
     expectEqual(waiting.blocks, [.note("Waiting for first fetch…")], "claude card: waiting note")
@@ -1531,8 +1555,8 @@ func testCodexUsageCard() {
 
     let failed = codexUsageCard(summary: nil, scanFailed: true, plan: nil, planFailureReason: "no_token",
                                 budget: 100, updatedAt: now, now: now)
-    expect(failed.blocks.contains(.note("Sign in with the Codex CLI to show your monthly limit")),
-           "codex card: a missing token explains the absent credits meter")
+    expect(!failed.blocks.contains(.note("Sign in with the Codex CLI to show your monthly limit")),
+           "codex card: the sign-in explanation moved to the Issues section")
     expect(has(failed) { if case .callout(let c) = $0 { return c.text == "Codex usage unavailable" }; return false },
            "codex card: scan failure callout")
 
@@ -1582,6 +1606,120 @@ func testCodexUsageCard() {
 
 // MARK: - Run all tests
 
+// MARK: - Issues
+
+func testIssueCenterDebounce() {
+    let t = Date(timeIntervalSince1970: 1_800_000_000)
+    var c = IssueCenter()
+    func network(_ at: Date) {
+        c.reportFailure(.claudeUsage, transient: true, severity: .error, title: "Network error", detail: nil, now: at)
+    }
+    network(t)
+    expect(c.issues.isEmpty && c.worst == nil, "issues: the first transient failure raises nothing")
+    network(t.addingTimeInterval(300))
+    expectEqual(c.issues.count, 1, "issues: the second consecutive transient failure raises")
+    expectEqual(c.issues.first?.since, t.addingTimeInterval(300), "issues: since is when it was raised")
+    network(t.addingTimeInterval(600))
+    expectEqual(c.issues.first?.since, t.addingTimeInterval(300), "issues: a continuing failure keeps its since")
+    c.reportSuccess(.claudeUsage)
+    expect(c.issues.isEmpty, "issues: success clears")
+    network(t.addingTimeInterval(900))
+    expect(c.issues.isEmpty, "issues: success resets the count, so one new failure stays silent")
+
+    c.reportFailure(.codexLimit, transient: false, severity: .error, title: "Sign-in expired", detail: "Run codex",
+                    now: t)
+    expectEqual(c.issues.map(\.title), ["Sign-in expired"], "issues: a non-transient failure raises at once")
+    expectEqual(c.worst, .error, "issues: worst reflects the raised severity")
+
+    // Sources are independent: one source's failures do not count toward another's.
+    var d = IssueCenter()
+    d.reportFailure(.codexScan, transient: true, severity: .warning, title: "a", detail: nil, now: t)
+    d.reportFailure(.codexLimit, transient: true, severity: .warning, title: "b", detail: nil, now: t)
+    expect(d.issues.isEmpty, "issues: failure counts are per source")
+    d.reportSuccess(.claudeScan)
+    expect(d.issues.isEmpty, "issues: success for an idle source is a no-op")
+}
+
+func testIssueCenterOrdering() {
+    let t = Date(timeIntervalSince1970: 1_800_000_000)
+    var c = IssueCenter()
+    c.reportFailure(.pricing, transient: false, severity: .warning, title: "old warning", detail: nil, now: t)
+    c.reportFailure(.codexScan, transient: false, severity: .warning, title: "new warning", detail: nil,
+                    now: t.addingTimeInterval(60))
+    c.reportFailure(.claudeUsage, transient: false, severity: .error, title: "error", detail: nil,
+                    now: t.addingTimeInterval(120))
+    expectEqual(c.issues.map(\.title), ["error", "old warning", "new warning"],
+                "issues: errors first, then oldest first within a severity")
+    expectEqual(c.worst, .error, "issues: worst is the highest severity")
+    c.reportSuccess(.claudeUsage)
+    expectEqual(c.worst, .warning, "issues: worst drops when the error clears")
+    expect(IssueSeverity.warning < IssueSeverity.error, "issues: error outranks warning")
+}
+
+func testPricingStaleness() {
+    let now = Date(timeIntervalSince1970: 1_800_000_000)
+    let day = 86_400.0
+    expect(pricingStaleness(fetchedAt: now.addingTimeInterval(-2 * day), now: now) == nil,
+           "pricing staleness: silent at 2 days")
+    expect(pricingStaleness(fetchedAt: now.addingTimeInterval(-3 * day), now: now) == nil,
+           "pricing staleness: silent at exactly 3 days")
+    expectEqual(pricingStaleness(fetchedAt: now.addingTimeInterval(-3 * day - 1), now: now), .warning,
+                "pricing staleness: warning just past 3 days")
+    expect(pricingStaleness(fetchedAt: now.addingTimeInterval(day), now: now) == nil,
+           "pricing staleness: a future fetch time is not stale")
+}
+
+func testIssueCenterPricing() {
+    let now = Date(timeIntervalSince1970: 1_800_000_000)
+    let day = 86_400.0
+    var c = IssueCenter()
+    c.reportPricing(.failed("network"), fetchedAt: nil, now: now)
+    expectEqual(c.issues.map(\.title), ["Pricing unavailable"], "pricing issue: no cache and a failed fetch is immediate")
+    expectEqual(c.worst, .error, "pricing issue: no cache is an error")
+    c.reportPricing(.fresh, fetchedAt: now, now: now)
+    expect(c.issues.isEmpty, "pricing issue: a fetch that lands clears it")
+    c.reportPricing(.failed("HTTP 503"), fetchedAt: now.addingTimeInterval(-day), now: now)
+    expect(c.issues.isEmpty, "pricing issue: a failed refresh on a 1-day-old cache is silent")
+    c.reportPricing(.failed("HTTP 503"), fetchedAt: now.addingTimeInterval(-4 * day), now: now)
+    expectEqual(c.issues.map(\.title), ["Prices last updated 4 days ago"], "pricing issue: stale cache warns")
+    expectEqual(c.worst, .warning, "pricing issue: stale cache is a warning")
+    c.reportPricing(.notModified, fetchedAt: now, now: now)
+    expect(c.issues.isEmpty, "pricing issue: a 304 clears it")
+}
+
+func testFailureWording() {
+    expect(isTransientFailure("network") && isTransientFailure("http_5xx"), "wording: network and 5xx are transient")
+    expect(!isTransientFailure("http_401") && !isTransientFailure("bad_shape") && !isTransientFailure("no_cookie"),
+           "wording: auth and parse failures are not transient")
+    expect(codexLimitFailureText("no_spend_control") == nil, "wording: no spend control is not a failure")
+    expectEqual(codexLimitFailureText("http_401")?.severity, .error, "wording: expired Codex sign-in is an error")
+    expectEqual(codexLimitFailureText("no_token")?.title, "Codex not signed in", "wording: missing token")
+    expectEqual(codexLimitFailureText("network")?.severity, .warning, "wording: Codex limit failures keep the budget meter")
+    expect(codexLimitFailureText("something_new") != nil, "wording: unknown reasons still report")
+    expectEqual(codexScanFailureText("no_sessions_dir").title, "Codex logs not found", "wording: missing sessions dir")
+    expectEqual(codexScanFailureText("other").title, "Codex log scan failed", "wording: unknown scan failure")
+}
+
+func testIssuesCard() {
+    let now = Date(timeIntervalSince1970: 1_800_000_000)
+    expect(issuesCard([], now: now) == nil, "issues card: absent when there are no issues")
+    let issues = [
+        Issue(source: .claudeUsage, severity: .error, title: "Cookie rejected or expired",
+              detail: "Paste a fresh one from claude.ai", since: now.addingTimeInterval(-7200)),
+        Issue(source: .pricing, severity: .warning, title: "Prices last updated 4 days ago", detail: nil, since: now),
+    ]
+    guard let card = issuesCard(issues, now: now) else { return expect(false, "issues card: expected a card") }
+    expect(card.provider == nil, "issues card: belongs to no provider")
+    expectEqual(card.title, "2 issues", "issues card: title counts the issues")
+    expectEqual(card.blocks, [
+        .callout(UsageCallout(text: "Cookie rejected or expired",
+                              detail: "Paste a fresh one from claude.ai · since 2h ago", severity: .critical)),
+        .callout(UsageCallout(text: "Prices last updated 4 days ago", detail: nil, severity: .warning)),
+    ], "issues card: one callout per issue, errors critical, age appended")
+    expectEqual(issuesCard([issues[1]], now: now)?.title, "1 issue", "issues card: singular title")
+}
+
+
 print("Running ClusageTests…")
 testFullLiveFixture()
 testParseResetDate()
@@ -1614,6 +1752,7 @@ testMonthToDateOnFirstOfMonth()
 testFutureDatedTurnIsIgnored()
 testLimitsOnlyLineStillReportsLimits()
 testCodexPlanUsageDefensiveBranches()
+testCodexPlanParseOutcome()
 testCodexDailySeries()
 testCodexDailySeriesAcrossDST()
 testUsagePace()
@@ -1632,6 +1771,12 @@ testWeeklyOnlyParse()
 testBindingWeekly()
 testMenuBarWeeklyPace()
 testWeeklyOnlyCard()
+testIssueCenterDebounce()
+testIssueCenterOrdering()
+testPricingStaleness()
+testIssueCenterPricing()
+testFailureWording()
+testIssuesCard()
 
 if failures == 0 {
     print("OK — all tests passed")

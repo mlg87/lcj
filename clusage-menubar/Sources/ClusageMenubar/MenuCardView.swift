@@ -199,10 +199,11 @@ final class MenuCardView: NSView, NSViewToolTipOwner {
         let midY = y + Self.headerH / 2
         let glyphCenter = NSPoint(x: contentLeft + 6, y: midY)
         switch card.provider {
-        case .claude: ProviderGlyph.drawClaude(center: glyphCenter, fontSize: 14, color: .labelColor)
-        case .codex:  ProviderGlyph.drawCodex(center: glyphCenter, diameter: 11, color: .labelColor)
+        case .claude?: ProviderGlyph.drawClaude(center: glyphCenter, fontSize: 14, color: .labelColor)
+        case .codex?:  ProviderGlyph.drawCodex(center: glyphCenter, diameter: 11, color: .labelColor)
+        case nil:      break   // the Issues section: the title stands alone
         }
-        let titleX = contentLeft + Self.iconIndent
+        let titleX = card.provider == nil ? contentLeft : contentLeft + Self.iconIndent
         let title = Self.text(card.title, Self.titleFont, .labelColor)
         let titleSize = title.size()
         title.draw(at: NSPoint(x: titleX, y: midY - titleSize.height / 2))

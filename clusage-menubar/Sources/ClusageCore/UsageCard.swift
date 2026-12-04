@@ -157,7 +157,8 @@ public enum UsageCardBlock: Equatable, Sendable {
 }
 
 public struct UsageCard: Equatable, Sendable {
-    public let provider: Provider
+    /// nil for a card that belongs to no provider (the Issues section): no glyph.
+    public let provider: Provider?
     public let title: String
     /// Plan name ("Business"), when a provider reports one.
     public let badge: String?
@@ -165,7 +166,7 @@ public struct UsageCard: Equatable, Sendable {
     public let freshness: String?
     public let blocks: [UsageCardBlock]
 
-    public init(provider: Provider, title: String, badge: String?, freshness: String?,
+    public init(provider: Provider?, title: String, badge: String?, freshness: String?,
                 blocks: [UsageCardBlock]) {
         self.provider = provider
         self.title = title
@@ -375,9 +376,11 @@ public func claudeUsageCard(snapshot: UsageSnapshot?, failureReason: String?, up
                             locale: Locale = .autoupdatingCurrent,
                             workingDays: WorkingDaysSettings = .disabled) -> UsageCard {
     var blocks: [UsageCardBlock] = []
-    if let failureReason {
-        let failure = claudeFailureText(failureReason)
-        blocks.append(.callout(UsageCallout(text: failure.title, detail: failure.detail, severity: .warning)))
+    if failureReason != nil {
+        // The cause and next step live in the Issues section (reported by the
+        // fetch lane, after a repeat for transient errors); the card only says
+        // there is nothing to show.
+        blocks.append(.note("Usage unavailable"))
     } else if let spend = snapshot?.spendOnly {
         // Usage-based org: no plan windows exist, so empty Session/Weekly tracks
         // would read as missing data. Show only the monthly budget.
@@ -415,6 +418,11 @@ public func claudeUsageCard(snapshot: UsageSnapshot?, failureReason: String?, up
 /// (`summary` / `scanFailed`), the ChatGPT spend-control fetch (`plan` /
 /// `planFailureReason`) and the personal `budget` used when no limit exists.
 ///
+/// `planFailureReason` does not change the card: a failed limit fetch leaves the
+/// credits meter out and the budget meter in, and the cause is reported through
+/// IssueCenter (see `codexLimitFailureText`). It stays in the signature so callers
+/// keep passing the whole lane state.
+///
 /// `pricing` says why dollar figures are missing when `summary` was aggregated
 /// without a price book: still loading, or the fetch failed with no cache.
 /// Token counts always show; a dollar figure is never invented.
@@ -451,15 +459,6 @@ public func codexUsageCard(summary: CodexSummary?, scanFailed: Bool,
         // The budget is in dollars; without prices there is nothing to measure it with.
         blocks.append(.meter(budgetMeter(summary: summary, budget: budget, now: now,
                                          calendar: calendar, locale: locale)))
-    }
-
-    // Plan-lane failures that explain why there is no credits meter.
-    if plan == nil, let reason = planFailureReason {
-        switch reason {
-        case "no_token": blocks.append(.note("Sign in with the Codex CLI to show your monthly limit"))
-        case "http_401": blocks.append(.note("Codex sign-in expired — run codex once to refresh"))
-        default:         break   // no spend control on this plan, or transient — budget meter covers it
-        }
     }
 
     // Log-reported flags, unless the credits meter already says the same thing.

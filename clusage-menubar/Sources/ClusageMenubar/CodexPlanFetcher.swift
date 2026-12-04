@@ -101,10 +101,15 @@ final class CodexPlanFetcher: @unchecked Sendable {
             return .degraded(reason: "http_5xx", updatedAt: now)
         }
 
-        guard let usage = CodexPlanUsage.parse(data) else {
+        switch CodexPlanUsage.parseOutcome(data) {
+        case .parsed(let usage):
+            return .ok(usage, updatedAt: now)
+        case .noSpendControl:
             // Valid response, but this plan exposes no spend control.
             return .degraded(reason: "no_spend_control", updatedAt: now)
+        case .badShape:
+            // A limit is there but unreadable: the endpoint probably changed.
+            return .degraded(reason: "bad_shape", updatedAt: now)
         }
-        return .ok(usage, updatedAt: now)
     }
 }
