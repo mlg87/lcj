@@ -1863,6 +1863,7 @@ func testClaudeUsageCardExtras() {
             case .breakdown: return "models"
             case .callout: return "callout"
             case .note(let n): return "note:\(n)"
+            case .sectionHeader(_, _, let c): return c ? "header:collapsed" : "header:expanded"
             }
         }
     }
@@ -1870,7 +1871,7 @@ func testClaudeUsageCardExtras() {
     expect(spendOnly?.spendOnly != nil, "claude extras: fixture is a usage-based org")
     let card = claudeUsageCard(snapshot: spendOnly, failureReason: nil, updatedAt: now, now: now, calendar: cal, locale: en,
                                extrasEnabled: true, summary: summary)
-    expectEqual(Array(kinds(card).prefix(4)), ["meter", "stats", "chart", "models"],
+    expectEqual(Array(kinds(card).prefix(5)), ["meter", "header:expanded", "stats", "chart", "models"],
                 "claude extras: tiles, chart and models sit beneath the spend meter")
     expect(kinds(card).contains("note:Estimated from Claude Code logs on this Mac"), "claude extras: footnote names the source")
     expect(card.blocks.contains { if case .stats(let t) = $0 { return t.map(\.label) == ["Today", "7 days", "30 days", "This month"] }; return false },
@@ -1895,6 +1896,73 @@ func testClaudeUsageCardExtras() {
     let codex = codexUsageCard(summary: aggregateCodexUsage(turnsBySession: [:], now: now, calendar: cal), scanFailed: false,
                                plan: nil, planFailureReason: nil, budget: 100, updatedAt: now, now: now, calendar: cal, locale: en)
     expect(kinds(codex).contains("note:Estimated from Codex logs on this Mac"), "codex card: footnote names the source")
+}
+
+func testCollapsibleSections() {
+    let (cal, now) = codexTestCalendar()
+    let en = Locale(identifier: "en_US")
+    let turns = [ClaudeTurn(timestamp: now.addingTimeInterval(-3600), model: "claude-sonnet-x", inputTokens: 1000,
+                            outputTokens: 100, key: "m1")]
+    let summary = aggregateClaudeUsage(turnsBySession: ["a": turns], priceBook: fixturePriceBook(), now: now, calendar: cal)
+    let spendOnly = UsageSnapshot.parse(usageBasedFixture.data(using: .utf8)!)
+    func card(_ collapsed: Set<String>, summary: ClaudeSummary? = summary) -> UsageCard {
+        claudeUsageCard(snapshot: spendOnly, failureReason: nil, updatedAt: now, now: now, calendar: cal, locale: en,
+                        extrasEnabled: true, summary: summary, collapsed: collapsed)
+    }
+    func kinds(_ c: UsageCard) -> [String] {
+        c.blocks.map {
+            switch $0 {
+            case .meter: return "meter"
+            case .stats: return "stats"
+            case .dailyChart: return "chart"
+            case .breakdown: return "models"
+            case .callout: return "callout"
+            case .note: return "note"
+            case .sectionHeader(_, _, let c): return c ? "header:collapsed" : "header:expanded"
+            }
+        }
+    }
+
+    // Keys: one per provider, stable across releases.
+    expectEqual(sectionCollapseKey(provider: .claude, section: CardSection.stats), "section_collapsed.claude.stats",
+                "collapse key: provider and section")
+    expect(sectionCollapseKey(provider: .claude, section: CardSection.stats) != sectionCollapseKey(provider: .codex, section: CardSection.stats),
+           "collapse key: providers do not share state")
+
+    // Nothing collapsed: one toggle row, then the usual stats.
+    expectEqual(card([]), claudeUsageCard(snapshot: spendOnly, failureReason: nil, updatedAt: now, now: now, calendar: cal,
+                                          locale: en, extrasEnabled: true, summary: summary),
+                "collapse: an empty set changes nothing")
+    expectEqual(Array(kinds(card([])).prefix(5)), ["meter", "header:expanded", "stats", "chart", "models"], "collapse: expanded order")
+
+    // Collapsed: the toggle row stays, the body goes, the meter and notes are untouched.
+    let hidden = card(Set(CardSection.all))
+    expectEqual(kinds(hidden), ["meter", "header:collapsed"],
+                "collapse: only the toggle row remains of the stats area, notes included")
+    expect(hidden.blocks.contains(.sectionHeader(section: CardSection.stats, title: "Stats", collapsed: true)),
+           "collapse: the header is titled Stats")
+    expect(kinds(card([])).contains("note"), "collapse: expanded card has the notes that collapsing hides")
+
+    // No prices: the toggle still covers the tiles; chart and models are absent either way.
+    let noPrices = aggregateClaudeUsage(turnsBySession: ["a": turns], now: now, calendar: cal)
+    let bare = card([], summary: noPrices)
+    expect(kinds(bare).contains("header:expanded") && !kinds(bare).contains("chart") && !kinds(bare).contains("models"),
+           "collapse: without prices the toggle covers the tiles only")
+    let idle = card(Set(CardSection.all), summary: aggregateClaudeUsage(turnsBySession: [:], priceBook: fixturePriceBook(),
+                                                                         now: now, calendar: cal))
+    expect(!kinds(idle).contains { $0.hasPrefix("header:") }, "collapse: a card with no activity has nothing to toggle")
+
+    // The Codex card takes the same input.
+    let codex = codexUsageCard(summary: aggregateCodexUsage(turnsBySession: [:], now: now, calendar: cal), scanFailed: false,
+                               plan: nil, planFailureReason: nil, budget: 100, updatedAt: now, now: now, calendar: cal,
+                               locale: en, collapsed: Set(CardSection.all))
+    expect(codex.blocks.allSatisfy { if case .stats = $0 { return false }; if case .dailyChart = $0 { return false }
+                                     if case .breakdown = $0 { return false }; return true },
+           "collapse: codex card carries no stats body when collapsed")
+
+    expectEqual(UsageCardBlock.sectionHeader(section: "stats", title: "Stats", collapsed: false).sectionID, CardSection.stats,
+                "section id: the header carries it")
+    expect(UsageCardBlock.note("x").sectionID == nil, "section id: notes have none")
 }
 
 print("Running ClusageTests…")
@@ -1958,6 +2026,7 @@ testParseClaudeLog()
 testClaudeCost()
 testAggregateClaudeUsage()
 testClaudeUsageCardExtras()
+testCollapsibleSections()
 
 if failures == 0 {
     print("OK — all tests passed")

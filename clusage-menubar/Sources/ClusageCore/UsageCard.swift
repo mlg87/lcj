@@ -154,6 +154,30 @@ public enum UsageCardBlock: Equatable, Sendable {
     case breakdown(UsageBreakdown)
     case callout(UsageCallout)
     case note(String)
+    /// Toggle row for the card's stats area (cost tiles, daily chart, top models).
+    /// One per card, so a single click hides or shows all of them.
+    case sectionHeader(section: String, title: String, collapsed: Bool)
+}
+
+/// Stable id of the collapsible stats area (the usage meters, notes and callouts
+/// never collapse). Persisted via `sectionCollapseKey`, so renaming it resets
+/// the user's choice.
+public enum CardSection {
+    public static let stats = "stats"
+    public static let all = [stats]
+}
+
+extension UsageCardBlock {
+    /// The collapsible section a toggle row controls; nil for every other block.
+    public var sectionID: String? {
+        if case .sectionHeader(let id, _, _) = self { return id }
+        return nil
+    }
+}
+
+/// UserDefaults key for one provider's section state. Pure so the format is pinned by tests.
+public func sectionCollapseKey(provider: Provider, section: String) -> String {
+    "section_collapsed.\(provider.rawValue).\(section)"
 }
 
 public struct UsageCard: Equatable, Sendable {
@@ -383,7 +407,8 @@ public func claudeUsageCard(snapshot: UsageSnapshot?, failureReason: String?, up
                             workingDays: WorkingDaysSettings = .disabled,
                             extrasEnabled: Bool = false, summary: ClaudeSummary? = nil,
                             scanFailed: Bool = false,
-                            pricing: PricingStatus = .ready) -> UsageCard {
+                            pricing: PricingStatus = .ready,
+                            collapsed: Set<String> = []) -> UsageCard {
     var blocks: [UsageCardBlock] = []
     if failureReason != nil {
         // The cause and next step live in the Issues section (reported by the
@@ -423,7 +448,7 @@ public func claudeUsageCard(snapshot: UsageSnapshot?, failureReason: String?, up
                                                 detail: "The Claude log scan failed", severity: .warning)))
         } else if let summary {
             blocks += costBlocks(summary, source: "Claude Code", pricing: pricing, now: now,
-                                 calendar: calendar, locale: locale)
+                                 calendar: calendar, locale: locale, collapsed: collapsed)
         } else {
             blocks.append(.note("Waiting for first scan…"))
         }
@@ -452,7 +477,8 @@ public func codexUsageCard(summary: CodexSummary?, scanFailed: Bool,
                            calendar: Calendar = .current,
                            locale: Locale = .autoupdatingCurrent,
                            workingDays: WorkingDaysSettings = .disabled,
-                           pricing: PricingStatus = .ready) -> UsageCard {
+                           pricing: PricingStatus = .ready,
+                           collapsed: Set<String> = []) -> UsageCard {
     var blocks: [UsageCardBlock] = []
     let limits = summary?.limitStatus
     let hasWindows = limits?.primaryUsedPercent != nil || limits?.secondaryUsedPercent != nil
@@ -498,7 +524,7 @@ public func codexUsageCard(summary: CodexSummary?, scanFailed: Bool,
                                             detail: "The session-log scan failed", severity: .warning)))
     } else if let summary {
         blocks += costBlocks(summary, source: "Codex", pricing: pricing, now: now,
-                             calendar: calendar, locale: locale)
+                             calendar: calendar, locale: locale, collapsed: collapsed)
     } else {
         blocks.append(.note("Waiting for first scan…"))
     }
@@ -517,18 +543,27 @@ public func codexUsageCard(summary: CodexSummary?, scanFailed: Bool,
 /// `pricing` says why dollar figures are missing when `summary` was aggregated
 /// without a price book. Token counts always show; a dollar figure is never invented.
 private func costBlocks(_ summary: CodexSummary, source: String, pricing: PricingStatus, now: Date,
-                        calendar: Calendar, locale: Locale) -> [UsageCardBlock] {
+                        calendar: Calendar, locale: Locale, collapsed: Set<String>) -> [UsageCardBlock] {
     var blocks: [UsageCardBlock] = []
+    // One toggle for the whole stats area, notes included: they describe the
+    // stats, so they hide with them. A card with no activity has no toggle and
+    // always shows its notes. Failures are never hidden: they live in the Issues section.
+    var isCollapsed = false
     if summary.lastActivity != nil {
-        blocks.append(.stats(usageStats(summary)))
-        if summary.pricesAvailable, summary.last30DaysCost > 0, !summary.daily.isEmpty {
-            blocks.append(.dailyChart(usageDailyChart(summary, calendar: calendar, locale: locale)))
-        }
-        // Without prices every row would read "no price", which blames the models.
-        if summary.pricesAvailable, !summary.perModel.isEmpty {
-            blocks.append(.breakdown(usageModelBreakdown(summary.perModel)))
+        isCollapsed = collapsed.contains(CardSection.stats)
+        blocks.append(.sectionHeader(section: CardSection.stats, title: "Stats", collapsed: isCollapsed))
+        if !isCollapsed {
+            blocks.append(.stats(usageStats(summary)))
+            if summary.pricesAvailable, summary.last30DaysCost > 0, !summary.daily.isEmpty {
+                blocks.append(.dailyChart(usageDailyChart(summary, calendar: calendar, locale: locale)))
+            }
+            // Without prices every row would read "no price", which blames the models.
+            if summary.pricesAvailable, !summary.perModel.isEmpty {
+                blocks.append(.breakdown(usageModelBreakdown(summary.perModel)))
+            }
         }
     }
+    if isCollapsed { return blocks }
     blocks.append(.note(activityNote(summary, source: source, now: now)))
     if !summary.pricesAvailable {
         blocks.append(.note(pricing == .unavailable ? "Pricing unavailable" : "Loading prices…"))

@@ -453,7 +453,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             menu.addItem(.separator())
         }
         if showClaudeSection {
-            addView(MenuCardView(card: claudeCard(now: now)), to: menu)
+            addCollapsibleCard(provider: .claude, to: menu) { [unowned self] in claudeCard(now: $0) }
             // Center Dash overlays two windows on one track, so it needs a key.
             if statusView.style == .centerDash {
                 addView(MenuBarKeyView(dashedLabel: centerDashDashedLabel(showCodex: showCodexSection)), to: menu)
@@ -461,7 +461,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         if showCodexSection {
             if showClaudeSection { menu.addItem(.separator()) }
-            addView(MenuCardView(card: codexCard(now: now)), to: menu)
+            addCollapsibleCard(provider: .codex, to: menu) { [unowned self] in codexCard(now: $0) }
         }
 
         menu.addItem(.separator())
@@ -531,6 +531,29 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         menu.addItem(item)
     }
 
+    /// A provider card whose cost sections collapse on click. The rebuild closure
+    /// reads the persisted collapse state itself (claudeCard / codexCard), so a
+    /// toggle is: save, rebuild, resize.
+    private func addCollapsibleCard(provider: Provider, to menu: NSMenu, build: @escaping (Date) -> UsageCard) {
+        let view = MenuCardView(card: build(Date()))
+        let item = NSMenuItem()
+        item.view = view
+        item.isEnabled = false
+        menu.addItem(item)
+        view.onToggle = { [weak view, weak item, weak menu] section in
+            let collapsed = SectionCollapseStore.isCollapsed(provider: provider, section: section)
+            SectionCollapseStore.setCollapsed(!collapsed, provider: provider, section: section)
+            guard let view else { return }
+            view.update(card: build(Date()))   // resizes the view itself
+            // Live resize is a best effort: itemChanged is public API that asks the
+            // open menu to re-measure the item. If the menu ignores it, the saved
+            // state still applies the next time the menu opens (menuNeedsUpdate
+            // rebuilds every card), and the view has already resized itself, so
+            // nothing draws outside its bounds.
+            if let item, let menu { menu.itemChanged(item) }
+        }
+    }
+
     private func claudeCard(now: Date) -> UsageCard {
         var summary: ClaudeSummary?
         var scanFailed = false
@@ -541,17 +564,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         let enabled = claudeExtrasEnabled
         let pricing = pricingStatus
+        let collapsed = SectionCollapseStore.collapsedSections(for: .claude)
         switch latestState {
         case .ok(let snap, let updatedAt)?:
             return claudeUsageCard(snapshot: snap, failureReason: nil, updatedAt: updatedAt, now: now,
                                    workingDays: WorkingDaysStore.load(), extrasEnabled: enabled,
-                                   summary: summary, scanFailed: scanFailed, pricing: pricing)
+                                   summary: summary, scanFailed: scanFailed, pricing: pricing, collapsed: collapsed)
         case .degraded(let reason, let updatedAt)?:
             return claudeUsageCard(snapshot: nil, failureReason: reason, updatedAt: updatedAt, now: now,
-                                   extrasEnabled: enabled, summary: summary, scanFailed: scanFailed, pricing: pricing)
+                                   extrasEnabled: enabled, summary: summary, scanFailed: scanFailed, pricing: pricing, collapsed: collapsed)
         case nil:
             return claudeUsageCard(snapshot: nil, failureReason: nil, updatedAt: nil, now: now,
-                                   extrasEnabled: enabled, summary: summary, scanFailed: scanFailed, pricing: pricing)
+                                   extrasEnabled: enabled, summary: summary, scanFailed: scanFailed, pricing: pricing, collapsed: collapsed)
         }
     }
 
@@ -576,7 +600,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         return codexUsageCard(summary: summary, scanFailed: scanFailed, plan: plan,
                               planFailureReason: planFailure, budget: CodexBudgetStore.load(),
                               updatedAt: updatedAt, now: now, workingDays: WorkingDaysStore.load(),
-                              pricing: pricingStatus)
+                              pricing: pricingStatus,
+                              collapsed: SectionCollapseStore.collapsedSections(for: .codex))
     }
 
     private func addOpenURLItem(to menu: NSMenu, title: String, url: URL) {

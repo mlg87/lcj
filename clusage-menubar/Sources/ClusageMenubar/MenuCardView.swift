@@ -109,8 +109,11 @@ final class MenuCardView: NSView, NSViewToolTipOwner {
 
     // MARK: State
 
-    private let card: UsageCard
+    private var card: UsageCard
     private var toolTipText: [NSView.ToolTipTag: String] = [:]
+    /// Called with the section id when a collapsible header is clicked or pressed
+    /// through accessibility. The owner persists the state and calls `update(card:)`.
+    var onToggle: ((String) -> Void)?
 
     init(card: UsageCard) {
         self.card = card
@@ -122,6 +125,16 @@ final class MenuCardView: NSView, NSViewToolTipOwner {
     required init?(coder: NSCoder) { nil }
 
     override var isFlipped: Bool { true }
+
+    /// Swaps in a rebuilt card (after a section toggle) and resizes to fit.
+    /// Resizing the view is all this view can do; whether an open menu follows is
+    /// up to the owner (see AppDelegate.toggleSection).
+    func update(card: UsageCard) {
+        self.card = card
+        setFrameSize(NSSize(width: frame.width, height: Self.height(of: card)))
+        needsDisplay = true
+        NSAccessibility.post(element: self, notification: .layoutChanged)
+    }
 
     override func setFrameSize(_ newSize: NSSize) {
         super.setFrameSize(newSize)
@@ -137,7 +150,8 @@ final class MenuCardView: NSView, NSViewToolTipOwner {
     private static func height(of block: UsageCardBlock) -> CGFloat {
         switch block {
         case .meter:              return meterH
-        case .stats:              return statH
+        case .stats:              return sectionTitleH + 4 + statH
+        case .sectionHeader:      return sectionTitleH
         case .dailyChart:         return chartH
         case .breakdown(let b):   return sectionTitleH + 4 + CGFloat(b.rows.count) * breakdownRowH
         case .callout(let c):     return 16 + (c.detail == nil ? 0 : 14)
@@ -187,6 +201,8 @@ final class MenuCardView: NSView, NSViewToolTipOwner {
             switch block {
             case .meter(let m):      drawMeter(m, y: y)
             case .stats(let s):      drawStats(s, y: y)
+            case .sectionHeader(_, let title, let collapsed):
+                drawSectionHeader(title, collapsed: collapsed, y: y)
             case .dailyChart(let c): drawChart(c, y: y)
             case .breakdown(let b):  drawBreakdown(b, y: y)
             case .callout(let c):    drawCallout(c, y: y)
@@ -340,8 +356,10 @@ final class MenuCardView: NSView, NSViewToolTipOwner {
 
     // MARK: Stats
 
-    private func drawStats(_ stats: [UsageStat], y: CGFloat) {
+    private func drawStats(_ stats: [UsageStat], y top: CGFloat) {
         guard !stats.isEmpty else { return }
+        drawSectionTitle("Costs", subtitle: nil, trailing: nil, y: top)
+        let y = top + Self.sectionTitleH + 4
         let n = CGFloat(stats.count)
         let colW = (contentW - Self.statGap * (n - 1)) / n
         for (i, stat) in stats.enumerated() {
@@ -357,6 +375,14 @@ final class MenuCardView: NSView, NSViewToolTipOwner {
 
     // MARK: Daily chart
 
+    /// The stats toggle row: a disclosure chevron (▾ expanded, ▸ collapsed) and a title.
+    private func drawSectionHeader(_ title: String, collapsed: Bool, y: CGFloat) {
+        let str = NSMutableAttributedString()
+        str.append(Self.text(collapsed ? "▸ " : "▾ ", Self.sectionFont, .secondaryLabelColor))
+        str.append(Self.text(title, Self.sectionFont, .labelColor))
+        Self.drawTruncated(str, x: contentLeft, y: y, maxWidth: contentW)
+    }
+
     private func drawSectionTitle(_ title: String, subtitle: String?, trailing: String?, y: CGFloat) {
         var trailingW: CGFloat = 0
         if let trailing {
@@ -365,7 +391,8 @@ final class MenuCardView: NSView, NSViewToolTipOwner {
             trailingW = size.width
             t.draw(at: NSPoint(x: contentRight - size.width, y: y + 1))
         }
-        let str = NSMutableAttributedString(attributedString: Self.text(title, Self.sectionFont, .labelColor))
+        let str = NSMutableAttributedString()
+        str.append(Self.text(title, Self.sectionFont, .labelColor))
         if let subtitle { str.append(Self.text("  " + subtitle, Self.smallFont, .secondaryLabelColor)) }
         Self.drawTruncated(str, x: contentLeft, y: y, maxWidth: contentW - trailingW - 10)
     }
@@ -472,6 +499,47 @@ final class MenuCardView: NSView, NSViewToolTipOwner {
         Self.drawTruncated(Self.text(note, Self.smallFont, .secondaryLabelColor), x: contentLeft, y: y, maxWidth: contentW)
     }
 
+    // MARK: Collapsible headers
+
+    /// Clickable header rows: (section id, title, collapsed, rect in view coordinates).
+    /// One source for mouse hit-testing and accessibility, like blockOrigins for drawing.
+    private func headerHits() -> [(section: String, title: String, collapsed: Bool, rect: NSRect)] {
+        blockOrigins().compactMap { block, y in
+            guard case .sectionHeader(let id, let title, let collapsed) = block else { return nil }
+            // Full-width row, a little taller than the text, so the target is easy to hit.
+            return (id, title, collapsed, NSRect(x: 0, y: y - 2, width: bounds.width, height: Self.sectionTitleH + 4))
+        }
+    }
+
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+
+    /// Same approach as WorkingDaysGridView: a view-based item receives mouseDown
+    /// itself and, since nothing calls the item's action, the menu stays open.
+    override func mouseDown(with event: NSEvent) {
+        guard onToggle != nil else { return }
+        let point = convert(event.locationInWindow, from: nil)
+        if let hit = headerHits().first(where: { $0.rect.contains(point) }) {
+            onToggle?(hit.section)
+        }
+    }
+
+    /// Each header is a button with a press action and an expanded/collapsed value.
+    override func accessibilityChildren() -> [Any]? {
+        guard onToggle != nil else { return nil }
+        let hits = headerHits()
+        guard !hits.isEmpty else { return nil }
+        return hits.map { hit in
+            let element = SectionHeaderAccessibilityElement()
+            element.setAccessibilityRole(.button)
+            element.setAccessibilityLabel("\(hit.title) section")
+            element.setAccessibilityValue(hit.collapsed ? "collapsed" : "expanded")
+            element.setAccessibilityParent(self)
+            element.setAccessibilityFrameInParentSpace(hit.rect)
+            element.onPress = { [weak self] in self?.onToggle?(hit.section) }
+            return element
+        }
+    }
+
     // MARK: Tooltips
 
     /// Hover text for each chart column. It only repeats what the stat tiles and
@@ -510,6 +578,18 @@ final class MenuCardView: NSView, NSViewToolTipOwner {
         m.addAttribute(.paragraphStyle, value: para, range: NSRange(location: 0, length: m.length))
         m.draw(with: NSRect(x: x, y: y, width: maxWidth, height: ceil(m.size().height)),
                options: [.usesLineFragmentOrigin, .truncatesLastVisibleLine])
+    }
+}
+
+/// Accessibility button for a collapsible header; `accessibilityPerformPress` is what
+/// VoiceOver and keyboard access call.
+final class SectionHeaderAccessibilityElement: NSAccessibilityElement {
+    var onPress: (() -> Void)?
+
+    override func accessibilityPerformPress() -> Bool {
+        guard let onPress else { return false }
+        onPress()
+        return true
     }
 }
 

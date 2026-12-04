@@ -83,6 +83,10 @@ One drawn card per visible provider, laid out the way dedicated usage trackers
   cost tiles (today / 7 days / 30 days / this month), a 30-day daily cost chart
   (today highlighted, hover a day for detail), and the top models over 7 days.
   Costs are API-equivalent estimates. See [Claude cost extras](#claude-cost-extras).
+  The "Stats" header above them has a chevron (▾ / ▸): click it to hide or show
+  all three, and the notes under them, without closing the menu. The choice is
+  remembered per provider across restarts. The meters and the Issues section
+  never collapse.
 - **Menu bar key** — with Center Dash active, a one-line legend for the solid
   (weekly) and dashed (5-hour) marks.
 - **Open Claude Usage / Open Codex Usage** open each provider's own usage page.
