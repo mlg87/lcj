@@ -2,7 +2,7 @@
 ///
 /// GET https://chatgpt.com/backend-api/wham/usage (the same internal endpoint
 /// the ChatGPT Codex usage page calls) reports, for workspaces with spend
-/// controls enabled, a monthly per-user credit limit:
+/// controls enabled, a monthly per-user limit, in credits or dollars:
 ///
 ///   {"plan_type":"business", ...,
 ///    "spend_control":{"reached":false,"individual_limit":{
@@ -13,17 +13,21 @@
 ///
 /// This gives Codex a true percent-of-limit gauge, matching how the Claude
 /// column works. Note limit/used/remaining are JSON *strings*; percents are
-/// numbers; reset_at is epoch seconds. Since Dec 2026 the limit may also carry
-/// `"unit":"usd"` (group-based spend controls), meaning the amounts are dollars, not
-/// credits; with no `unit` (or `"credit"`) they are credits. Any other unit is not one we
-/// can label, so parse returns nil rather than show it as credits; the Codex client
-/// (codex-rs/backend-client map_individual_limit) does the same. Undocumented internal endpoint (same
+/// numbers; reset_at is epoch seconds. Undocumented internal endpoint (same
 /// gray area as the claude.ai usage endpoint) — parse defensively and degrade
 /// to the dollar-budget barometer when absent.
+///
+/// The limit may also carry `"unit":"usd"` (seen with `source: group_based_spend_controls`),
+/// meaning the amounts are dollars; an absent unit or `"credit"` means credits. Any other
+/// unit makes parse return nil, as the Codex client does (see
+/// https://github.com/openai/codex/blob/986dc881/codex-rs/backend-client/src/client.rs,
+/// `map_individual_limit`; the `unit` field was added to the client schema in that commit,
+/// 2026-12-02).
 
 import Foundation
 
-/// Monthly credit spend-control state for the signed-in Codex user.
+/// Monthly spend-control state (limit in credits, or dollars when `unit` is `usd`)
+/// for the signed-in Codex user.
 public struct CodexPlanUsage: Equatable, Sendable {
     public let limitCredits: Double
     public let usedCredits: Double
@@ -35,8 +39,9 @@ public struct CodexPlanUsage: Equatable, Sendable {
     public let reached: Bool
     /// Top-level plan_type ("business", "plus", …), shown as the dropdown badge.
     public let planType: String?
-    /// `individual_limit.unit` as reported ("usd"); nil means credits. The field names above
-    /// say "credits" for historical reasons; the values are in this unit.
+    /// `individual_limit.unit` as reported (`"usd"` or `"credit"`); nil when absent or empty,
+    /// which also means credits. The *Credits field names above say credits for historical
+    /// reasons; the values are in this unit.
     public let unit: String?
 
     public init(limitCredits: Double, usedCredits: Double, remainingCredits: Double,
@@ -55,9 +60,11 @@ public struct CodexPlanUsage: Equatable, Sendable {
     /// True when the limit is denominated in US dollars rather than credits.
     public var isUSD: Bool { unit?.lowercased() == "usd" }
 
-    /// An amount in the limit's unit. Dollars: "$1.46" (exact), or "$1" without cents or
-    /// grouping for the menu bar. Credits: a whole number, grouped unless `whole`.
+    /// An amount in the limit's unit. Dollars: "$1.46" (exact); with `whole`, rounded to whole
+    /// dollars (no cents, no grouping) for the menu bar. Credits: a whole number, grouped
+    /// unless `whole`. Non-finite values render as "–".
     public func formatAmount(_ value: Double, locale: Locale = .autoupdatingCurrent, whole: Bool = false) -> String {
+        guard value.isFinite else { return "–" }
         if isUSD {
             let f = NumberFormatter()
             f.locale = locale
@@ -91,10 +98,12 @@ public struct CodexPlanUsage: Equatable, Sendable {
             return nil
         }
         guard let limitCredits = credits("limit"),
-              let usedCredits = credits("used")
+              let usedCredits = credits("used"),
+              limitCredits.isFinite, usedCredits.isFinite   // "nan"/"inf" parse as Doubles
         else { return nil }
 
-        let remaining = credits("remaining") ?? max(0, limitCredits - usedCredits)
+        let remaining = credits("remaining").flatMap { $0.isFinite ? $0 : nil }
+            ?? max(0, limitCredits - usedCredits)
         let percent: Int
         if let p = limit["used_percent"] as? NSNumber {
             percent = clampPercent(Int(p.doubleValue.rounded()))

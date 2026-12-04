@@ -285,7 +285,7 @@ private func limitMeter(title: String, subtitle: String?, bucket: Bucket?,
                            limitReached: b.percent >= 100, now: now))
 }
 
-/// Monthly spend against the org budget, paced like the Codex monthly credits: where an even
+/// Monthly spend against the org budget, paced like the Codex monthly limit: where an even
 /// burn through the UTC month would be, and when the current rate runs out. The reset follows
 /// `Spend.nextReset`.
 private func spendMeter(_ spend: Spend, now: Date, calendar: Calendar, locale: Locale,
@@ -439,8 +439,9 @@ public func codexUsageCard(summary: CodexSummary?, scanFailed: Bool,
                      freshness: freshnessText(updatedAt, now: now), blocks: blocks)
 }
 
-/// ChatGPT spend control. Pace uses the exact credit ratio, not the rounded
-/// percent: 4,279 of 4,300 rounds to "100%" but still has hours of runway.
+/// ChatGPT spend control, in credits or dollars. Pace uses the exact used/limit ratio, not
+/// the rounded percent: with credits, 4,279 of 4,300 rounds to "100%" but still has hours of
+/// runway.
 private func creditsMeter(_ plan: CodexPlanUsage, now: Date, calendar: Calendar,
                           locale: Locale, workingDays: WorkingDaysSettings) -> UsageMeter {
     let exact = plan.limitCredits > 0 ? plan.usedCredits / plan.limitCredits * 100 : Double(plan.usedPercent)

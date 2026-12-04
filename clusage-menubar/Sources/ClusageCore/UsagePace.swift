@@ -45,7 +45,7 @@ public struct UsagePace: Equatable, Sendable {
 }
 
 /// Pace for a window running from `windowStart` to `resetsAt`. `usedPercent` is
-/// a Double so callers with an exact ratio (credits used ÷ limit) don't lose the
+/// a Double so callers with an exact ratio (used ÷ limit) don't lose the
 /// last fraction of a point to rounding — at 99.5% that fraction is the answer.
 /// nil when the reset is unknown, already past, or the window is degenerate.
 public func usagePace(usedPercent: Double, windowStart: Date, resetsAt: Date?, now: Date) -> UsagePace? {
@@ -79,7 +79,7 @@ public func usagePace(usedPercent: Double, resetsAt: Date?, windowLength: TimeIn
 }
 
 /// Pace for a calendar-month window that ends at `resetsAt` (Codex monthly
-/// credits: the previous reset is one calendar month earlier, so a February
+/// limit: the previous reset is one calendar month earlier, so a February
 /// window is shorter than an August one).
 public func monthlyUsagePace(usedPercent: Double, resetsAt: Date?, now: Date,
                              calendar: Calendar = .current) -> UsagePace? {

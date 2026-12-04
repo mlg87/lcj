@@ -555,9 +555,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         lastClaudeWasSpendOnly
     }
 
-    /// Codex reports a monthly credit limit (ChatGPT spend control) that resets on a calendar
-    /// month boundary: a billing-anniversary reset keeps the calendar pace, so offering the
-    /// setting there would do nothing.
+    /// Codex reports a monthly limit (credits or dollars; ChatGPT spend control) that
+    /// resets on a calendar month boundary: a billing-anniversary reset keeps the calendar pace,
+    /// so offering the setting there would do nothing.
     private var hasCodexCreditLimit: Bool {
         if case .ok(let plan, _)? = latestPlanState { return isMonthBoundaryReset(plan.resetsAt) }
         return false

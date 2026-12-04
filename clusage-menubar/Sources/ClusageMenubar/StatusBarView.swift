@@ -459,7 +459,7 @@ final class StatusBarView: NSView {
         spend.formatted(minor, wholeUnits: true)
     }
 
-    /// Claude's usage-based budget in its currency; same cells as Codex credits.
+    /// Claude's usage-based budget in its currency; same cells as the Codex monthly limit.
     private func spendGridColumns() -> [GridColumn] {
         guard let spend = spendOnly else { return [] }
         return monthlyBudgetColumns(
@@ -487,8 +487,9 @@ final class StatusBarView: NSView {
     /// monthly reset date) only exists when ChatGPT reports a real limit.
     private func codexGridColumns() -> [GridColumn] {
         let c = codexDisplay()
-        // With a real credit limit, speak credits (or dollars when the limit is in USD): the 1D/7D cells are API-equivalent
-        // dollar estimates, which sit oddly beside a credit budget and have no credit equivalent.
+        // With a real limit, show it in the limit's own unit (credits, or dollars when it is in
+        // USD). The 1D/7D cells are API-equivalent dollar estimates and have no equivalent in
+        // the limit's unit.
         if let plan = codexPlan {
             // `reset_at` is whatever ChatGPT sends (a workspace can reset on its billing day),
             // so keep the reset date unless it is a UTC calendar-month boundary.
@@ -747,8 +748,9 @@ final class StatusBarView: NSView {
                     resetsAt: limits?.primaryResetsAt))
             } else if let plan = codexPlan {
                 // Monthly is the long window, so it takes the solid fill.
-                // Credits, not API-equivalent dollars: the limit is in credits, and no credit
-                // equivalent exists for the 7-day dollar estimate.
+                // The limit's own unit (credits, or dollars when it is in USD), not the
+                // API-equivalent estimate. The 7-day dollar estimate has no equivalent in that
+                // unit.
                 let used = plan.isUSD ? plan.formatAmount(plan.usedCredits, whole: true)
                                       : "\(formatTokens(Int(plan.usedCredits.rounded()))) cr"
                 rows.append(CenterDashRow(

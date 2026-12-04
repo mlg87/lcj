@@ -1124,7 +1124,7 @@ func testCodexUsdLimit() {
     let body = #"{"plan_type":"ent26","spend_control":{"reached":false,"individual_limit":{"source":"group_based_spend_controls","unit":"usd","limit":"1000.02","used":"1.4616199731826782","remaining":"998.5583800268173","used_percent":0,"remaining_percent":100,"reset_after_seconds":2418046,"reset_at":1798761600}}}"#
     let plan = CodexPlanUsage.parse(Data(body.utf8))
     expect(plan?.isUSD == true, "codex usd: the unit field is read")
-    expectEqual(plan?.formatAmount(1.4616, locale: en), "$1.46", "codex usd: exact dollars in the dropdown")
+    expectEqual(plan?.formatAmount(plan?.usedCredits ?? 0, locale: en), "$1.46", "codex usd: exact dollars in the dropdown")
     expectEqual(plan?.formatAmount(1000.02, locale: en, whole: true), "$1000", "codex usd: whole dollars, no grouping, in the menu bar")
     let card = meters(codexUsageCard(summary: nil, scanFailed: false, plan: plan, planFailureReason: nil, budget: 100,
                                      updatedAt: now, now: now, calendar: cal, locale: en)).first
@@ -1135,15 +1135,58 @@ func testCodexUsdLimit() {
         let u = unit.map { #""unit":"\#($0)","# } ?? ""
         return Data(#"{"spend_control":{"reached":false,"individual_limit":{\#(u)"limit":"4300","used":"100","remaining":"4200","used_percent":2,"reset_at":1788220801}}}"#.utf8)
     }
-    expect(CodexPlanUsage.parse(unitBody(nil))?.isUSD == false, "codex unit: absent means credits")
-    expect(CodexPlanUsage.parse(unitBody("credit")) != nil && CodexPlanUsage.parse(unitBody("credit"))?.isUSD == false,
-           "codex unit: \"credit\" means credits")
+    let creditsPlan = CodexPlanUsage.parse(unitBody(nil))
+    expect(creditsPlan?.isUSD == false, "codex unit: absent means credits")
+    let creditUnit = CodexPlanUsage.parse(unitBody("credit"))
+    expect(creditUnit != nil, "codex unit: \"credit\" parses")
+    expect(creditUnit?.isUSD == false, "codex unit: \"credit\" means credits")
     expect(CodexPlanUsage.parse(unitBody("eur")) == nil, "codex unit: an unknown unit is not shown as credits")
+    let upper = CodexPlanUsage.parse(unitBody("USD"))
+    expect(upper != nil, "codex unit: \"USD\" parses")
+    expect(upper?.isUSD == true, "codex unit: unit match is case-insensitive")
+    let mixed = CodexPlanUsage.parse(unitBody("Credit"))
+    expect(mixed != nil, "codex unit: \"Credit\" parses")
+    expect(mixed?.isUSD == false, "codex unit: \"Credit\" means credits")
+    let emptyUnit = CodexPlanUsage.parse(unitBody(""))
+    expect(emptyUnit != nil, "codex unit: empty unit parses")
+    expect(emptyUnit?.isUSD == false, "codex unit: empty unit means credits")
+    expect(emptyUnit?.unit == nil, "codex unit: empty unit is stored as nil")
+    // "nan"/"inf" parse as Doubles; reject them rather than trap in Int conversion.
+    for bad in ["nan", "inf", "-inf"] {
+        let limitBad = #"{"spend_control":{"individual_limit":{"limit":"\#(bad)","used":"1"}}}"#
+        let usedBad = #"{"spend_control":{"individual_limit":{"limit":"10","used":"\#(bad)"}}}"#
+        expect(CodexPlanUsage.parse(Data(limitBad.utf8)) == nil, "codex parse: non-finite limit \(bad) is rejected")
+        expect(CodexPlanUsage.parse(Data(usedBad.utf8)) == nil, "codex parse: non-finite used \(bad) is rejected")
+    }
+    let badRemaining = #"{"spend_control":{"individual_limit":{"limit":"10","used":"4","remaining":"nan"}}}"#
+    expectEqual(CodexPlanUsage.parse(Data(badRemaining.utf8))?.remainingCredits, 6,
+                "codex parse: non-finite remaining falls back to limit - used")
     // No unit field: still credits, as before.
     let legacy = CodexPlanUsage(limitCredits: 4300, usedCredits: 100, remainingCredits: 4200, usedPercent: 2,
                                 resetsAt: nil, reached: false)
     expect(!legacy.isUSD, "codex credits: no unit means credits")
-    expectEqual(legacy.formatAmount(4300, locale: en), "4,300", "codex credits: grouped whole number")
+    expectEqual(creditsPlan?.formatAmount(4300, locale: en), "4,300", "codex credits: grouped whole number")
+    expectEqual(legacy.formatAmount(4300.4, whole: true), "4300", "codex credits: whole, no grouping")
+    // formatAmount edge cases (dollars).
+    expectEqual(plan?.formatAmount(0.4, locale: en, whole: true), "$0", "codex usd: whole rounds down")
+    expectEqual(plan?.formatAmount(999.5, locale: en, whole: true), "$1000", "codex usd: whole rounds up")
+    expectEqual(plan?.formatAmount(0, locale: en), "$0.00", "codex usd: zero")
+    expectEqual(plan?.formatAmount(1_234_567.891, locale: en), "$1,234,567.89", "codex usd: grouped cents")
+    expectEqual(plan?.formatAmount(1_234_567.891, locale: en, whole: true), "$1234568", "codex usd: whole ungrouped")
+    expectEqual(plan?.formatAmount(.nan, locale: en), "–", "codex usd: NaN renders as a dash")
+    expectEqual(plan?.formatAmount(.infinity, locale: en, whole: true), "–", "codex usd: inf renders as a dash")
+    expectEqual(legacy.formatAmount(.nan), "–", "codex credits: NaN renders as a dash")
+    expectEqual(legacy.formatAmount(.infinity, whole: true), "–", "codex credits: inf renders as a dash")
+    // Locale-sensitive currency formatting follows the locale (expected string built independently).
+    let de = Locale(identifier: "de_DE")
+    let deFormatter = NumberFormatter()
+    deFormatter.locale = de
+    deFormatter.numberStyle = .currency
+    deFormatter.currencyCode = "USD"
+    deFormatter.minimumFractionDigits = 2
+    deFormatter.maximumFractionDigits = 2
+    expectEqual(plan?.formatAmount(1.46, locale: de), deFormatter.string(from: NSNumber(value: 1.46)),
+                "codex usd: de_DE locale formatting")
 }
 
 func testCodexUsageCard() {

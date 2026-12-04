@@ -106,7 +106,8 @@ RESETS 9:00 PM │  F  ▓▓▓░ 90%  │  MO ▓▓▓░ 84%  RST 8/31
   parsed locally from `~/.codex/sessions/**/*.jsonl` (no network, no auth).
   Switch to raw token counts via **Settings → Codex Column → Token Counts**.
 - **`MO`** — the month gauge. When your ChatGPT workspace has **spend controls**
-  enabled, this is the real monthly credit limit fetched from
+  enabled, this is the real monthly limit (credits, or dollars when the workspace sets it
+  in dollars) fetched from
   `chatgpt.com/backend-api/wham/usage` (standard green/yellow/red limit bands) and
   `RST` shows the reset date. Auth is zero-setup: the Bearer token is read fresh
   from the Codex CLI's own `~/.codex/auth.json`, never logged, never sent anywhere
@@ -225,9 +226,10 @@ in all three menu bar layouts. Orgs with 5-hour/weekly limits are unaffected.
   limit as the **Monthly credits** meter above). Workspaces whose limit is set in dollars
   (ChatGPT sends `"unit":"usd"`) show dollars instead, and the meter reads **Monthly spend**.
 
-**Dropdown** — a **Monthly spend** meter (Codex: **Monthly credits**) with used against
-the limit (`$9.42 of $1,000.00`), the amount remaining, the time until reset, and the
-same pace tick and verdict as every other meter (`83% in reserve`, `Runs out in 3d 4h`).
+**Dropdown** — a **Monthly spend** meter (Codex: **Monthly credits**, or **Monthly spend**
+when the limit is in dollars) with used against the limit (`$9.42 of $1,000.00`), the amount
+remaining, the time until reset, and the same pace tick and verdict as every other meter
+(`83% in reserve`, `Runs out in 3d 4h`).
 
 **Menu bar** — the month the budget covers is named (`DEC`), and the reset time is not
 shown because the budget resets at the end of the month; the dropdown has the exact time.
@@ -238,10 +240,13 @@ shown because the budget resets at the end of the month; the dropdown has the ex
 | Remaining Capacity | `Dec ▰▰▰▰▰ 99% left` | `Dec ▰▰▰▰▰ 100% left` |
 | Center Dash | `DEC 1% · $9` | `DEC 0% · 0 cr` |
 
-With a Codex credit limit, Usage Grid and Center Dash replace the estimated `1D`/`7D`
-cost and the `RST` date with the credit gauge: those estimates come from local logs and
-have no credit equivalent. Codex without a credit limit keeps its previous layout, and
-the two providers can be in different modes at once.
+A limit set in dollars shows dollars instead of credits: Center Dash `DEC 0% · $1` (no `cr`
+suffix) and Usage Grid `USED $1 / $1000`.
+
+With a Codex monthly limit, Usage Grid and Center Dash replace the estimated `1D`/`7D`
+cost and the `RST` date with the limit gauge: those estimates come from local logs and
+have no equivalent in the limit's unit. Codex without a credit limit keeps its previous
+layout, and the two providers can be in different modes at once.
 
 **When it resets.** Claude's usage response has no reset date for the spend budget. The
 reset is taken to be 00:00 UTC on the 1st of the month, as stated in the
@@ -260,7 +265,7 @@ verdicts count only the days you work.
   weekend days as days off; click any day to flip it (PTO, holidays, sick days, or a
   weekend you will work). The title shows the resulting count (`December 2026 · 17 working
   days`). **Reset to weekdays** clears the month.
-- It applies to Claude's monthly spend and to Codex's monthly credits, whose resets
+- It applies to Claude's monthly spend and to Codex's monthly limit, whose resets
   both fall on the 1st (UTC). A reset that is not a calendar-month boundary keeps the
   calendar pace.
 - `Runs out in …` is a real time: it skips weekends and days off.
@@ -372,8 +377,9 @@ Menu Bar** entries are greyed out, since there is nothing to switch between.
 **`MO` shows dollars instead of a percent** — your ChatGPT plan reports no spend
 control, so the gauge falls back to the monthly budget barometer. If your workspace
 does have spend controls, make sure the Codex CLI is signed in (`~/.codex/auth.json`);
-the Codex card says which case you're in: a **Monthly credits** meter for a real
-limit, a **Monthly budget · personal target** meter plus a sign-in note otherwise.
+the Codex card says which case you're in: a **Monthly credits** (or **Monthly spend**, for a
+dollar limit) meter for a real limit, a **Monthly budget · personal target** meter plus a
+sign-in note otherwise.
 
 **Launch at Login doesn't work** — `SMAppService` requires the app to be in a stable
 location (e.g. `/Applications`). It won't work when run via `swift run` or directly
