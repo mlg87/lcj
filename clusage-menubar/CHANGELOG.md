@@ -5,6 +5,14 @@ All notable changes to clusage-menubar.
 Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 Versioning: [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.12.1](https://github.com/mlg87/lcj/compare/clusage-menubar-v0.12.0...clusage-menubar-v0.12.1) (2026-12-04)
+
+
+### Bug Fixes
+
+* **clusage-menubar:** share the currency formatter for Codex limits and match Claude's spend meter ([0f811b0](https://github.com/mlg87/lcj/commit/0f811b089f43342f15226dc580547f07af846990))
+* **clusage-menubar:** show the Codex monthly limit in dollars when ChatGPT reports USD ([2803d02](https://github.com/mlg87/lcj/commit/2803d02a3792f0e4d95b66c6600e9816c49b2d5d))
+
 ## [0.12.0](https://github.com/mlg87/lcj/compare/clusage-menubar-v0.11.0...clusage-menubar-v0.12.0) (2026-12-04)
 
 
