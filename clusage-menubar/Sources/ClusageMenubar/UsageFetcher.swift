@@ -76,6 +76,16 @@ final class UsageFetcher: @unchecked Sendable {
     private static func fetch(session: URLSession) async -> FetchState {
         let now = Date()
 
+        // CLUSAGE_USAGE_FIXTURE: path to a usage response body parsed instead of calling claude.ai,
+        // so a plan shape this account does not have can be drawn in the real menu bar.
+        if let path = ProcessInfo.processInfo.environment["CLUSAGE_USAGE_FIXTURE"], !path.isEmpty {
+            guard let data = FileManager.default.contents(atPath: path),
+                  let snapshot = UsageSnapshot.parse(data) else {
+                return .degraded(reason: "bad_shape", updatedAt: now)
+            }
+            return .ok(snapshot, updatedAt: now)
+        }
+
         guard let cookie = CookieStore.load() else {
             return .degraded(reason: "no_cookie", updatedAt: now)
         }
