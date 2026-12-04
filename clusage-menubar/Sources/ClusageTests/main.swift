@@ -1117,6 +1117,26 @@ func testWorkingDaysCards() {
                 "working-days card: a non-calendar reset is unchanged")
 }
 
+/// ChatGPT group-based spend controls report dollars: `"unit":"usd"` on the limit.
+func testCodexUsdLimit() {
+    let (cal, now) = codexTestCalendar()
+    let en = Locale(identifier: "en_US")
+    let body = #"{"plan_type":"ent26","spend_control":{"reached":false,"individual_limit":{"source":"group_based_spend_controls","unit":"usd","limit":"1000.02","used":"1.4616199731826782","remaining":"998.5583800268173","used_percent":0,"remaining_percent":100,"reset_after_seconds":2418046,"reset_at":1798761600}}}"#
+    let plan = CodexPlanUsage.parse(Data(body.utf8))
+    expect(plan?.isUSD == true, "codex usd: the unit field is read")
+    expectEqual(plan?.formatAmount(1.4616, locale: en), "$1.46", "codex usd: exact dollars in the dropdown")
+    expectEqual(plan?.formatAmount(1000.02, locale: en, whole: true), "$1000", "codex usd: whole dollars, no grouping, in the menu bar")
+    let card = meters(codexUsageCard(summary: nil, scanFailed: false, plan: plan, planFailureReason: nil, budget: 100,
+                                     updatedAt: now, now: now, calendar: cal, locale: en)).first
+    expectEqual(card?.title, "Monthly spend", "codex usd: the meter says spend, not credits")
+    expectEqual(card?.subtitle, "$1.46 / $1,000.02", "codex usd: amounts are dollars")
+    // No unit field: still credits, as before.
+    let legacy = CodexPlanUsage(limitCredits: 4300, usedCredits: 100, remainingCredits: 4200, usedPercent: 2,
+                                resetsAt: nil, reached: false)
+    expect(!legacy.isUSD, "codex credits: no unit means credits")
+    expectEqual(legacy.formatAmount(4300, locale: en), "4,300", "codex credits: grouped whole number")
+}
+
 func testCodexUsageCard() {
     let (cal, now) = codexTestCalendar()   // 2026-08-26 14:00 Denver
     let en = Locale(identifier: "en_US")
@@ -1218,6 +1238,7 @@ testBudgetMonthLabel()
 testUsageBasedSpendCard()
 testWorkingDays()
 testWorkingDaysCards()
+testCodexUsdLimit()
 testCodexUsageCard()
 
 if failures == 0 {

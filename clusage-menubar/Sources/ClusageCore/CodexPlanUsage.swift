@@ -13,7 +13,9 @@
 ///
 /// This gives Codex a true percent-of-limit gauge, matching how the Claude
 /// column works. Note limit/used/remaining are JSON *strings*; percents are
-/// numbers; reset_at is epoch seconds. Undocumented internal endpoint (same
+/// numbers; reset_at is epoch seconds. Since Dec 2026 the limit may also carry
+/// `"unit":"usd"` (group-based spend controls), meaning the amounts are dollars, not
+/// credits; with no `unit` they are credits. Undocumented internal endpoint (same
 /// gray area as the claude.ai usage endpoint) — parse defensively and degrade
 /// to the dollar-budget barometer when absent.
 
@@ -31,9 +33,13 @@ public struct CodexPlanUsage: Equatable, Sendable {
     public let reached: Bool
     /// Top-level plan_type ("business", "plus", …), shown as the dropdown badge.
     public let planType: String?
+    /// `individual_limit.unit` as reported ("usd"); nil means credits. The field names above
+    /// say "credits" for historical reasons; the values are in this unit.
+    public let unit: String?
 
     public init(limitCredits: Double, usedCredits: Double, remainingCredits: Double,
-                usedPercent: Int, resetsAt: Date?, reached: Bool, planType: String? = nil) {
+                usedPercent: Int, resetsAt: Date?, reached: Bool, planType: String? = nil,
+                unit: String? = nil) {
         self.limitCredits = limitCredits
         self.usedCredits = usedCredits
         self.remainingCredits = remainingCredits
@@ -41,6 +47,26 @@ public struct CodexPlanUsage: Equatable, Sendable {
         self.resetsAt = resetsAt
         self.reached = reached
         self.planType = planType
+        self.unit = unit
+    }
+
+    /// True when the limit is denominated in US dollars rather than credits.
+    public var isUSD: Bool { unit?.lowercased() == "usd" }
+
+    /// An amount in the limit's unit. Dollars: "$1.46" (exact), or "$1" without cents or
+    /// grouping for the menu bar. Credits: a whole number, grouped unless `whole`.
+    public func formatAmount(_ value: Double, locale: Locale = .autoupdatingCurrent, whole: Bool = false) -> String {
+        if isUSD {
+            let f = NumberFormatter()
+            f.locale = locale
+            f.numberStyle = .currency
+            f.currencyCode = "USD"
+            f.minimumFractionDigits = whole ? 0 : 2
+            f.maximumFractionDigits = whole ? 0 : 2
+            if whole { f.usesGroupingSeparator = false }
+            return f.string(from: NSNumber(value: whole ? value.rounded() : value)) ?? String(format: "$%.2f", value)
+        }
+        return whole ? "\(Int(value.rounded()))" : formatTokensLong(Int(value.rounded()), locale: locale)
     }
 
     /// Parse the wham/usage response body. Returns nil when the response has
@@ -84,6 +110,7 @@ public struct CodexPlanUsage: Equatable, Sendable {
             usedPercent: percent,
             resetsAt: resetsAt,
             reached: (spend["reached"] as? Bool) ?? false,
-            planType: (doc["plan_type"] as? String).flatMap { $0.isEmpty ? nil : $0 })
+            planType: (doc["plan_type"] as? String).flatMap { $0.isEmpty ? nil : $0 },
+            unit: (limit["unit"] as? String).flatMap { $0.isEmpty ? nil : $0 })
     }
 }

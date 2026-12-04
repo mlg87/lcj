@@ -487,7 +487,7 @@ final class StatusBarView: NSView {
     /// monthly reset date) only exists when ChatGPT reports a real limit.
     private func codexGridColumns() -> [GridColumn] {
         let c = codexDisplay()
-        // With a real credit limit, speak credits: the 1D/7D cells are API-equivalent
+        // With a real credit limit, speak credits (or dollars when the limit is in USD): the 1D/7D cells are API-equivalent
         // dollar estimates, which sit oddly beside a credit budget and have no credit equivalent.
         if let plan = codexPlan {
             // `reset_at` is whatever ChatGPT sends (a workspace can reset on its billing day),
@@ -495,7 +495,7 @@ final class StatusBarView: NSView {
             return monthlyBudgetColumns(
                 month: budgetMonthLabel(resetsAt: plan.resetsAt),
                 percent: plan.usedPercent, color: c.monthColor,
-                used: "\(Int(plan.usedCredits.rounded())) / \(Int(plan.limitCredits.rounded()))",
+                used: "\(plan.formatAmount(plan.usedCredits, whole: true)) / \(plan.formatAmount(plan.limitCredits, whole: true))",
                 reset: isMonthBoundaryReset(plan.resetsAt) ? nil : (c.monthReset ?? "–"))
         }
         return [
@@ -749,10 +749,11 @@ final class StatusBarView: NSView {
                 // Monthly is the long window, so it takes the solid fill.
                 // Credits, not API-equivalent dollars: the limit is in credits, and no credit
                 // equivalent exists for the 7-day dollar estimate.
-                let used = formatTokens(Int(plan.usedCredits.rounded()))
+                let used = plan.isUSD ? plan.formatAmount(plan.usedCredits, whole: true)
+                                      : "\(formatTokens(Int(plan.usedCredits.rounded()))) cr"
                 rows.append(CenterDashRow(
                     name: "GPT", week: plan.usedPercent, hour: nil,
-                    valueText: "\(budgetMonthLabel(resetsAt: plan.resetsAt)) \(plan.usedPercent)% · \(used) cr",
+                    valueText: "\(budgetMonthLabel(resetsAt: plan.resetsAt)) \(plan.usedPercent)% · \(used)",
                     resetsAt: plan.resetsAt, resetApplies: !isMonthBoundaryReset(plan.resetsAt)))
             } else if let summary = codexSummary {
                 let month = budgetFillPercent(monthCost: summary.monthToDateCost, budget: codexBudget)
