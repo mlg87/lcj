@@ -221,6 +221,27 @@ public func relativeAgo(_ date: Date, now: Date) -> String {
     return "\(hours / 24)d ago"
 }
 
+/// What the pace math concluded, before wording: the dropdown sentence (`paceStatus`) and
+/// the menu bar's short form (`menuBarWeeklyPace`) must never disagree.
+public enum PaceVerdict: Equatable, Sendable {
+    case limitReached
+    case onPace
+    case reserve(points: Int)
+    case runsOut(at: Date)
+    case deficit(points: Int)
+}
+
+/// nil when there is no verdict yet: unknown reset, or too little of the window elapsed.
+public func paceVerdict(pace: UsagePace?, usedPercent: Double, limitReached: Bool) -> PaceVerdict? {
+    if limitReached { return .limitReached }
+    guard let pace, pace.projectedPercent != nil else { return nil }
+    let gap = usedPercent - pace.expectedPercent
+    if abs(gap) <= paceOnPaceTolerance { return .onPace }
+    if gap < 0 { return .reserve(points: Int((-gap).rounded())) }
+    if let out = pace.runsOutAt { return .runsOut(at: out) }
+    return .deficit(points: Int(gap.rounded()))
+}
+
 /// The pace verdict beside a meter's reset line.
 ///
 /// Deficit is reported as its consequence ("Runs out in 2h 10m") rather than
@@ -229,15 +250,30 @@ public func relativeAgo(_ date: Date, now: Date) -> String {
 /// the half you can act on. The deficit itself is visible on the bar.
 public func paceStatus(pace: UsagePace?, usedPercent: Double, limitReached: Bool,
                        now: Date) -> UsageStatusText? {
-    if limitReached { return UsageStatusText("Limit reached", .critical) }
-    guard let pace, pace.projectedPercent != nil else { return nil }
-    let gap = usedPercent - pace.expectedPercent
-    if abs(gap) <= paceOnPaceTolerance { return UsageStatusText("On pace", .normal) }
-    if gap < 0 { return UsageStatusText("\(Int((-gap).rounded()))% in reserve", .normal) }
-    if let out = pace.runsOutAt {
-        return UsageStatusText("Runs out in \(detailCountdown(to: out, from: now))", .warning)
+    switch paceVerdict(pace: pace, usedPercent: usedPercent, limitReached: limitReached) {
+    case nil:                   return nil
+    case .limitReached:         return UsageStatusText("Limit reached", .critical)
+    case .onPace:               return UsageStatusText("On pace", .normal)
+    case .reserve(let n):       return UsageStatusText("\(n)% in reserve", .normal)
+    case .runsOut(let out):     return UsageStatusText("Runs out in \(detailCountdown(to: out, from: now))", .warning)
+    case .deficit(let n):       return UsageStatusText("\(n)% in deficit", .warning)
     }
-    return UsageStatusText("\(Int(gap.rounded()))% in deficit", .warning)
+}
+
+/// The weekly pace verdict at menu bar length. "–" when there is none: no bucket, unknown
+/// reset, or under paceMinimumElapsedFraction of the week elapsed.
+public func menuBarWeeklyPace(_ bucket: Bucket?, now: Date) -> UsageStatusText {
+    guard let b = bucket else { return UsageStatusText("–", .normal) }
+    let pace = usagePace(usedPercent: Double(b.percent), resetsAt: b.resetsAt,
+                         windowLength: UsageWindow.week, now: now)
+    switch paceVerdict(pace: pace, usedPercent: Double(b.percent), limitReached: b.percent >= 100) {
+    case nil:               return UsageStatusText("–", .normal)
+    case .limitReached:     return UsageStatusText("limit hit", .critical)
+    case .onPace:           return UsageStatusText("on pace", .normal)
+    case .reserve(let n):   return UsageStatusText("\(n)% reserve", .normal)
+    case .runsOut(let out): return UsageStatusText("out in \(menuBarCountdown(to: out, from: now))", .warning)
+    case .deficit(let n):   return UsageStatusText("\(n)% over pace", .warning)
+    }
 }
 
 /// Degraded-fetch reasons (UsageFetcher's vocabulary) as a headline + next step.
@@ -283,6 +319,16 @@ private func limitMeter(title: String, subtitle: String?, bucket: Bucket?,
         detail: resetSentence(b.resetsAt, now: now, calendar: calendar, locale: locale),
         status: paceStatus(pace: pace, usedPercent: Double(b.percent),
                            limitReached: b.percent >= 100, now: now))
+}
+
+/// claude.ai's "This week's usage by product", minus the products at 0%. nil when nothing
+/// was used yet: rows of 0% say nothing.
+private func weekByProductBreakdown(_ shares: [WeekShare]) -> UsageBreakdown? {
+    let rows = shares.filter { $0.percent > 0 }.map {
+        UsageBreakdownRow(name: $0.name, fraction: Double($0.percent) / 100, value: "\($0.percent)%")
+    }
+    guard !rows.isEmpty else { return nil }
+    return UsageBreakdown(title: "This week by product", subtitle: "share of usage", rows: rows)
 }
 
 /// Monthly spend against the org budget, paced like the Codex monthly limit: where an even
@@ -338,9 +384,13 @@ public func claudeUsageCard(snapshot: UsageSnapshot?, failureReason: String?, up
         blocks.append(.meter(spendMeter(spend, now: now, calendar: calendar, locale: locale,
                                          workingDays: workingDays)))
     } else if let snap = snapshot {
-        blocks.append(.meter(limitMeter(title: "Session", subtitle: "5-hour", bucket: snap.session,
-                                        windowLength: UsageWindow.fiveHours, now: now,
-                                        calendar: calendar, locale: locale)))
+        // A plan with no 5-hour limit (2026-12 $200/mo plan) would show a permanently empty
+        // Session track; drop it so the card is about the week.
+        if !snap.isWeeklyOnly {
+            blocks.append(.meter(limitMeter(title: "Session", subtitle: "5-hour", bucket: snap.session,
+                                            windowLength: UsageWindow.fiveHours, now: now,
+                                            calendar: calendar, locale: locale)))
+        }
         blocks.append(.meter(limitMeter(title: "Weekly", subtitle: "all models", bucket: snap.weeklyAll,
                                         windowLength: UsageWindow.week, now: now,
                                         calendar: calendar, locale: locale)))
@@ -348,6 +398,9 @@ public func claudeUsageCard(snapshot: UsageSnapshot?, failureReason: String?, up
             blocks.append(.meter(limitMeter(title: "Weekly", subtitle: "\(scoped.label.capitalized) only",
                                             bucket: scoped, windowLength: UsageWindow.week, now: now,
                                             calendar: calendar, locale: locale)))
+        }
+        if let breakdown = weekByProductBreakdown(snap.weekByProduct) {
+            blocks.append(.breakdown(breakdown))
         }
     } else {
         blocks.append(.note("Waiting for first fetch…"))

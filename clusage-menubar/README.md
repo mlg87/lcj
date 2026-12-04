@@ -213,6 +213,34 @@ make app          # builds build/ClusageMenubar.app (no DMG)
 
 ---
 
+## Plans without a 5-hour limit
+
+Some Claude plans (for example the $200/mo plan, which claude.ai labels `Ultra`) have
+weekly limits only. Clusage reads the plan shape from each usage response: when the
+response has no 5-hour session limit, the display is built around the week; when a
+5-hour limit comes back (for example after a move to the $100/mo plan), the usual
+5-hour + weekly display returns at the next refresh. There is no setting.
+
+**Dropdown** — no **Session** meter. The weekly meters are unchanged, and a
+**This week by product** block shows each product's share of the week's usage
+(`Claude Code 100%`), from claude.ai's own breakdown. Products at 0% are left out.
+
+**Menu bar** — the 5-hour cells are replaced by a weekly pace verdict: `9% reserve`,
+`on pace`, `out in 2d8h` (amber), `14% over pace` (amber) or `limit hit` (red). The
+verdict follows the weekly limit that is further along (all models, or the
+model-specific one).
+
+| Layout | Claude |
+|---|---|
+| Usage Grid | `WK` gauge above `RESETS Tue 3:04 PM`, then `F` gauge above `PACE 9% reserve` |
+| Remaining Capacity | `Wk ▰▰▰▱▱ 68% left · ↻4d2h` above `Pace 9% reserve` |
+| Center Dash | solid weekly fill; the dashes end where an even burn through the week would be now (dashes past the fill = reserve), then `W32 · F1` and the weekly reset countdown. The menu bar key names the dashes `even pace`. |
+
+When a fetch fails, the week-first display is kept (with dashes) until the next
+successful response.
+
+---
+
 ## Monthly budgets (usage-based billing)
 
 Orgs billed by usage (for example an Enterprise org where each person has a monthly
@@ -325,6 +353,7 @@ make dmg      # app + ./create_dmg.sh — DMG in clusage-menubar/
 | `CLUSAGE_COOKIE` | *(unset)* | Overrides the stored session cookie at runtime (tests/CI). |
 | `CLUSAGE_CODEX_HOME` | `~/.codex` | Codex home to scan (`sessions/`, `archived_sessions/`, `auth.json`); point at a fixture tree for tests. |
 | `CLUSAGE_CHATGPT_TOKEN` | *(unset)* | Overrides the Bearer token read from `~/.codex/auth.json` for the monthly-limit fetch (tests/CI). |
+| `CLUSAGE_USAGE_FIXTURE` | *(unset)* | Path to a saved usage response body that is parsed instead of calling claude.ai, re-read on every refresh (draw a plan shape your account does not have). |
 
 ---
 

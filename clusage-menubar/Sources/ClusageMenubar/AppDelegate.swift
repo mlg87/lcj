@@ -279,7 +279,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         if showClaudeSection {
             addView(MenuCardView(card: claudeCard(now: now)), to: menu)
             // Center Dash overlays two windows on one track, so it needs a key.
-            if statusView.style == .centerDash { addView(MenuBarKeyView(), to: menu) }
+            if statusView.style == .centerDash {
+                addView(MenuBarKeyView(dashedLabel: centerDashDashedLabel(showCodex: showCodexSection)), to: menu)
+            }
         }
         if showCodexSection {
             if showClaudeSection { menu.addItem(.separator()) }
@@ -299,6 +301,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         // automatic icon, and an icon indents every item in its section.
         addCheckForUpdatesItem(to: menu)
         addQuitItem(to: menu)
+    }
+
+    /// What the Center Dash dashes mean right now. Codex can report a five-hour window beside
+    /// a Claude plan that has none, so both readings are named then.
+    private func centerDashDashedLabel(showCodex: Bool) -> String {
+        guard statusView.claudeWeeklyOnly else { return "5-hour" }
+        if showCodex, case .ok(let summary, _)? = latestCodexState,
+           summary.limitStatus?.primaryUsedPercent != nil {
+            return "even pace (CLD) · 5-hour (GPT)"
+        }
+        return "even pace"
     }
 
     /// Preferences sit one level down so the top level is usage plus actions,

@@ -517,7 +517,11 @@ final class MenuCardView: NSView, NSViewToolTipOwner {
 /// One-line legend for the Center Dash layout, drawn with the same marks the
 /// menu bar uses: two series share one track there, so they need a key.
 final class MenuBarKeyView: NSView {
-    init() {
+    /// What the dashes mean: "5-hour", or the even-burn point on a plan with no 5-hour limit.
+    private let dashedLabel: String
+
+    init(dashedLabel: String) {
+        self.dashedLabel = dashedLabel
         super.init(frame: NSRect(x: 0, y: 0, width: MenuCardView.width, height: 20))
         autoresizingMask = [.width]
     }
@@ -560,6 +564,6 @@ final class MenuBarKeyView: NSView {
                          xRadius: 1, yRadius: 1).fill()
         }
         x += swatch.width + 5
-        label("5-hour", .labelColor)
+        label(dashedLabel, .labelColor)
     }
 }
