@@ -5,9 +5,10 @@
 /// (menuNeedsUpdate delegate) so the dropdown always shows fresh data: one drawn
 /// card per provider (MenuCardView, fed by ClusageCore.UsageCard), then actions.
 ///
-/// Three refresh lanes share one cadence: the claude.ai limit fetch (UsageFetcher),
-/// the Codex local session-log scan (CodexScanner), and the ChatGPT monthly
-/// spend-control fetch (CodexPlanFetcher). The Codex lanes are no-ops on Macs
+/// Four refresh lanes share one cadence: the claude.ai limit fetch (UsageFetcher),
+/// the Codex local session-log scan (CodexScanner), the ChatGPT monthly
+/// spend-control fetch (CodexPlanFetcher), and the LiteLLM price book (PricingStore,
+/// at most one request per 24 hours). The Codex lanes are no-ops on Macs
 /// without a Codex install — the scanner degrades before touching the network,
 /// and the plan fetcher stops at the missing ~/.codex/auth.json.
 
@@ -42,6 +43,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     /// thread in synchronous file I/O, and can land out of order — a slow older
     /// scan overwriting latestCodexState with staler data than is on screen.
     private var scanInFlight = false
+
+    // MARK: Pricing
+    private let pricingStore = PricingStore()
+    /// Prices used to turn logged tokens into dollars; nil until the cache loads
+    /// or the first fetch lands. There is no built-in fallback.
+    private var priceBook: PriceBook?
+    private var pricingInFlight = false
+    /// What the last refresh attempt did, nil before the first finishes. Read by
+    /// the issues framework.
+    private(set) var lastPricingOutcome: PricingOutcome?
     /// Sparkle. nil when the process has no SUFeedURL, which means it is running unbundled
     /// (`swift run`): there SPUStandardUpdaterController reports a misconfigured updater
     /// in an alert a few seconds after launch.
@@ -154,9 +165,51 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             fetcher.fetchNow()
         }
         if visibility.codex && CodexScanner.isCodexInstalled() {
+            // Prices are only needed for Codex costs today; start the fetch with
+            // the other lanes so it never waits behind a scan.
+            refreshPricingIfNeeded()
             planFetcher.fetchNow()
             scanCodexNow()
         }
+    }
+
+    /// Load the cached price book, then ask the server if the cache is over 24
+    /// hours old. Everything blocking (file read, 5 MB download, JSON filter)
+    /// runs off the main thread; only the results are applied here.
+    private func refreshPricingIfNeeded() {
+        guard !pricingInFlight else { return }
+        if let priceBook, priceBook.isFresh(now: Date()) { return }
+        pricingInFlight = true
+        let store = pricingStore
+        Task.detached(priority: .utility) { [weak self] in
+            // Cached prices first, so a stale-but-present cache prices the cards
+            // while the refresh is still on the wire.
+            let cached = store.load()
+            await MainActor.run { self?.adoptPriceBook(cached) }
+            let outcome = await store.refreshIfNeeded()
+            let latest = outcome == .fresh || outcome == .notModified ? store.load() : nil
+            await MainActor.run {
+                guard let self else { return }
+                self.pricingInFlight = false
+                self.lastPricingOutcome = outcome
+                self.adoptPriceBook(latest)
+                self.redraw()
+            }
+        }
+    }
+
+    /// Use `book` when it differs from the current one and re-price the Codex
+    /// history. The per-file scan cache makes that re-scan cheap.
+    private func adoptPriceBook(_ book: PriceBook?) {
+        guard let book, book != priceBook else { return }
+        priceBook = book
+        if ProviderVisibilityStore.load().codex && CodexScanner.isCodexInstalled() { scanCodexNow() }
+    }
+
+    private var pricingStatus: PricingStatus {
+        if priceBook != nil { return .ready }
+        if case .failed? = lastPricingOutcome { return .unavailable }
+        return .loading
     }
 
     /// Run the blocking filesystem scan off the main thread, then apply on main.
@@ -165,13 +218,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private func scanCodexNow() {
         guard !scanInFlight else { return }
         scanInFlight = true
+        let book = priceBook
         Task.detached(priority: .utility) {
-            let state = CodexScanner.shared.scan()
+            let state = CodexScanner.shared.scan(priceBook: book)
             await MainActor.run { [weak self] in
                 guard let self else { return }
                 self.scanInFlight = false
                 self.latestCodexState = state
                 self.applyCodexState(state)
+                // Prices landed while this scan ran (the guard above dropped that
+                // request), so the result is unpriced or stale-priced: go again.
+                if self.priceBook != book { self.scanCodexNow() }
             }
         }
     }
@@ -387,7 +444,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         return codexUsageCard(summary: summary, scanFailed: scanFailed, plan: plan,
                               planFailureReason: planFailure, budget: CodexBudgetStore.load(),
-                              updatedAt: updatedAt, now: now, workingDays: WorkingDaysStore.load())
+                              updatedAt: updatedAt, now: now, workingDays: WorkingDaysStore.load(),
+                              pricing: pricingStatus)
     }
 
     private func addOpenURLItem(to menu: NSMenu, title: String, url: URL) {

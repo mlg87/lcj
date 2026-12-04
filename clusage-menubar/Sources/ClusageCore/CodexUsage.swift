@@ -94,9 +94,10 @@ public struct CodexLimitStatus: Equatable, Sendable, Codable {
 public struct CodexModelUsage: Equatable, Sendable {
     public let model: String
     public let totalTokens: Int
-    public let cost: Double
+    /// nil when the model has no known price (or no price book exists yet).
+    public let cost: Double?
 
-    public init(model: String, totalTokens: Int, cost: Double) {
+    public init(model: String, totalTokens: Int, cost: Double?) {
         self.model = model
         self.totalTokens = totalTokens
         self.cost = cost
@@ -143,6 +144,17 @@ public struct CodexSummary: Equatable, Sendable {
     /// today last; days without turns are zero rather than missing so a chart
     /// can index by position.
     public let daily: [CodexDailyUsage]
+    /// False when there was no price book at aggregation time: every cost is
+    /// then zero because nothing could be priced, not because nothing was spent.
+    public let pricesAvailable: Bool
+    /// Distinct models with no known price that appear in the 30-day or
+    /// month-to-date windows. Always 0 without a price book.
+    public let unpricedModelCount: Int
+    /// A window is a lower bound when a turn in it has no known price.
+    public let todayHasUnpriced: Bool
+    public let last7DaysHasUnpriced: Bool
+    public let last30DaysHasUnpriced: Bool
+    public let monthToDateHasUnpriced: Bool
 
     public init(todayTotal: Int, todayOutput: Int, todayCost: Double,
                 last7DaysTotal: Int, last7DaysOutput: Int, last7DaysCost: Double,
@@ -150,7 +162,10 @@ public struct CodexSummary: Equatable, Sendable {
                 monthToDateTotal: Int, monthToDateCost: Double,
                 perModel: [CodexModelUsage], sessionsToday: Int,
                 lastActivity: Date?, limitStatus: CodexLimitStatus?,
-                daily: [CodexDailyUsage] = []) {
+                daily: [CodexDailyUsage] = [],
+                pricesAvailable: Bool = false, unpricedModelCount: Int = 0,
+                todayHasUnpriced: Bool = false, last7DaysHasUnpriced: Bool = false,
+                last30DaysHasUnpriced: Bool = false, monthToDateHasUnpriced: Bool = false) {
         self.todayTotal = todayTotal
         self.todayOutput = todayOutput
         self.todayCost = todayCost
@@ -166,6 +181,12 @@ public struct CodexSummary: Equatable, Sendable {
         self.lastActivity = lastActivity
         self.limitStatus = limitStatus
         self.daily = daily
+        self.pricesAvailable = pricesAvailable
+        self.unpricedModelCount = unpricedModelCount
+        self.todayHasUnpriced = todayHasUnpriced
+        self.last7DaysHasUnpriced = last7DaysHasUnpriced
+        self.last30DaysHasUnpriced = last30DaysHasUnpriced
+        self.monthToDateHasUnpriced = monthToDateHasUnpriced
     }
 
     public static let empty = CodexSummary(
@@ -346,6 +367,12 @@ public func parseCodexTimestamp(_ iso: String?) -> Date? {
 /// Aggregate turns (grouped per session file) into today / rolling-7-day /
 /// rolling-30-day / month-to-date totals with API-equivalent dollar estimates.
 ///
+/// A turn whose model has no price in `priceBook` adds tokens but no cost, and
+/// marks every window containing it as a lower bound; it is never priced at a
+/// guessed rate.
+///
+/// - Parameter priceBook: nil while prices are still loading or unavailable.
+///   Costs are then zero and `pricesAvailable` is false.
 /// - Parameter turnsBySession: turns keyed by session file path (key only used to
 ///   count distinct sessions active today).
 /// - Parameter limitStatus: newest plan/limit flags the scanner saw; passed through.
@@ -355,6 +382,7 @@ public func parseCodexTimestamp(_ iso: String?) -> Date? {
 public func aggregateCodexUsage(
     turnsBySession: [String: [CodexTurn]],
     limitStatus: CodexLimitStatus? = nil,
+    priceBook: PriceBook? = nil,
     now: Date = Date(),
     calendar: Calendar = .current
 ) -> CodexSummary {
@@ -373,6 +401,8 @@ public func aggregateCodexUsage(
     var todayCost = 0.0, weekCost = 0.0, window30Cost = 0.0, mtdCost = 0.0
     var perModelTokens: [String: Int] = [:]
     var perModelCost: [String: Double] = [:]
+    var unpricedModels = Set<String>()
+    var todayUnpriced = false, weekUnpriced = false, window30Unpriced = false, mtdUnpriced = false
     var sessionsToday = 0
     var lastActivity: Date?
 
@@ -395,10 +425,18 @@ public func aggregateCodexUsage(
             } else {
                 lastActivity = t.timestamp
             }
-            let cost = costOfCodexTurn(t)
+            let turnCost = costOfCodexTurn(t, priceBook: priceBook)
+            let cost = turnCost ?? 0
+            // Without a book nothing can be priced; that is reported once through
+            // pricesAvailable, not as a lower bound on every window.
+            let unpriced = priceBook != nil && turnCost == nil
+            if unpriced && (t.timestamp >= monthWindowStart || t.timestamp >= monthStart) {
+                unpricedModels.insert(t.model ?? "unknown")
+            }
             if t.timestamp >= monthWindowStart {
                 window30Total += t.totalTokens
                 window30Cost += cost
+                if unpriced { window30Unpriced = true }
                 if let day = chartDayIndex(t.timestamp, dayStarts: dayStarts) {
                     dailyTokens[day] += t.totalTokens
                     dailyCost[day] += cost
@@ -407,30 +445,42 @@ public func aggregateCodexUsage(
             if t.timestamp >= monthStart {
                 mtdTotal += t.totalTokens
                 mtdCost += cost
+                if unpriced { mtdUnpriced = true }
             }
             if t.timestamp >= weekStart {
                 weekTotal += t.totalTokens
                 weekOutput += t.outputTokens
                 weekCost += cost
+                if unpriced { weekUnpriced = true }
                 let modelKey = t.model ?? "unknown"
                 perModelTokens[modelKey, default: 0] += t.totalTokens
-                perModelCost[modelKey, default: 0] += cost
+                if let turnCost { perModelCost[modelKey, default: 0] += turnCost }
             }
             if t.timestamp >= startOfToday {
                 todayTotal += t.totalTokens
                 todayOutput += t.outputTokens
                 todayCost += cost
+                if unpriced { todayUnpriced = true }
                 sessionActiveToday = true
             }
         }
         if sessionActiveToday { sessionsToday += 1 }
     }
 
+    // Priced models by cost descending, then models with no price by tokens, so
+    // a model with no cost never outranks one that has one.
     let perModel = perModelTokens.keys.map { model in
         CodexModelUsage(model: model,
                         totalTokens: perModelTokens[model] ?? 0,
-                        cost: perModelCost[model] ?? 0)
-    }.sorted { $0.cost > $1.cost }
+                        cost: perModelCost[model])
+    }.sorted { a, b in
+        switch (a.cost, b.cost) {
+        case let (x?, y?): return x != y ? x > y : a.model < b.model
+        case (_?, nil):    return true
+        case (nil, _?):    return false
+        case (nil, nil):   return a.totalTokens != b.totalTokens ? a.totalTokens > b.totalTokens : a.model < b.model
+        }
+    }
 
     let daily = dayStarts.count == 31
         ? (0..<30).map { CodexDailyUsage(day: dayStarts[$0], totalTokens: dailyTokens[$0], cost: dailyCost[$0]) }
@@ -443,7 +493,10 @@ public func aggregateCodexUsage(
         monthToDateTotal: mtdTotal, monthToDateCost: mtdCost,
         perModel: perModel, sessionsToday: sessionsToday,
         lastActivity: lastActivity, limitStatus: limitStatus,
-        daily: daily)
+        daily: daily,
+        pricesAvailable: priceBook != nil, unpricedModelCount: unpricedModels.count,
+        todayHasUnpriced: todayUnpriced, last7DaysHasUnpriced: weekUnpriced,
+        last30DaysHasUnpriced: window30Unpriced, monthToDateHasUnpriced: mtdUnpriced)
 }
 
 /// Index of the chart day containing `date`, by binary search over the 31

@@ -1,87 +1,30 @@
-/// CodexPricing.swift — token → dollar estimation for Codex usage.
+/// CodexPricing.swift — token → dollar estimation for Codex usage, budget bands
+/// and cost formatting.
 ///
 /// Codex business/credit plans never report a balance or limit window to the
 /// client (rate_limits.primary/secondary and credits.balance are null in every
-/// session log), so the app estimates spend instead: tokens priced at OpenAI's
-/// STANDARD API tier. Credit-plan internal rates may differ — treat the output
-/// as an "API-equivalent" estimate, not a bill.
-///
-/// Rates source: developers.openai.com/api/docs/pricing (standard tier,
-/// checked 2026-09-11). Update the table when prices move.
-///
-/// KNOWN GAPS, both of which under-report cost on heavy sessions:
-///   - gpt-5.6-sol's $4.00/$20.00 is promotional through 2026-11-21; it reverts
-///     after that date and this table will need the new rates.
-///   - Requests over 272K input tokens reprice the whole request (2x input,
-///     1.5x output) and that is not modelled here, so long agent sessions —
-///     which resend full context every turn — read low.
+/// session log), so the app estimates spend instead: tokens priced at the
+/// standard API tier from the live LiteLLM price book (see PriceBook.swift).
+/// Credit-plan internal rates may differ — treat the output as an
+/// "API-equivalent" estimate, not a bill.
 
 import Foundation
 
-// MARK: - Pricing model
-
-/// Dollars per 1M tokens.
-public struct CodexModelPricing: Equatable, Sendable {
-    public let input: Double
-    public let cachedInput: Double
-    public let output: Double
-
-    public init(input: Double, cachedInput: Double, output: Double) {
-        self.input = input
-        self.cachedInput = cachedInput
-        self.output = output
-    }
-}
-
-/// Standard-tier API prices for the models seen in Codex session logs.
-public let codexPricingTable: [String: CodexModelPricing] = [
-    "gpt-6-astra":   CodexModelPricing(input: 10.00, cachedInput: 1.00, output: 50.00),
-    "gpt-5.6-sol":   CodexModelPricing(input: 4.00, cachedInput: 0.40, output: 20.00),
-    "gpt-5.6-terra": CodexModelPricing(input: 2.00, cachedInput: 0.20, output: 12.00),
-    "gpt-5.6-luna":  CodexModelPricing(input: 0.20, cachedInput: 0.02, output: 1.20),
-    "gpt-5.4":       CodexModelPricing(input: 2.50, cachedInput: 0.25, output: 15.00),
-    "gpt-5.4-mini":  CodexModelPricing(input: 0.75, cachedInput: 0.075, output: 4.50),
-    "gpt-5.3-codex": CodexModelPricing(input: 1.75, cachedInput: 0.175, output: 14.00),
-]
-
-/// Applied to models with no table entry (e.g. "codex-auto-review", an internal
-/// model with no public price). terra = the mid-tier rate: a deliberate
-/// middle-of-the-road guess rather than best- or worst-case.
-public let codexFallbackPricing = CodexModelPricing(input: 2.00, cachedInput: 0.20, output: 12.00)
-
-/// Resolve pricing for a model name: exact match, then LONGEST prefix match
-/// (handles dated/suffixed variants like "gpt-5.6-luna-2026-08-01"), then fallback.
-///
-/// WHY longest match rather than first match: "gpt-5.4-mini-2026-08-01" prefixes
-/// both "gpt-5.4-mini" and "gpt-5.4", and Dictionary iteration order is
-/// randomized per process — a first-match scan priced the same model at $0.75 or
-/// $2.50 per 1M input depending on the launch.
-public func codexPricing(forModel model: String?) -> CodexModelPricing {
-    guard let model, !model.isEmpty else { return codexFallbackPricing }
-    if let exact = codexPricingTable[model] { return exact }
-    if let best = codexPricingTable.filter({ model.hasPrefix($0.key) })
-        .max(by: { $0.key.count < $1.key.count }) {
-        return best.value
-    }
-    return codexFallbackPricing
-}
-
-/// Estimated dollar cost of one turn. `input_tokens` includes the cached
-/// portion, so the uncached remainder is billed at the full input rate and the
-/// cached portion at the cached rate.
+/// Estimated dollar cost of one turn, or nil when the price book has no price
+/// for the turn's model (or there is no price book yet). `input_tokens`
+/// includes the cached portion, so the uncached remainder is billed at the
+/// full input rate and the cached portion at the cache-read rate.
 ///
 /// Ambient Codex Desktop sessions emit component-less lines (total_tokens set,
 /// input/output zero); those totals are priced at the input rate — the
 /// least-wrong single rate when the split is unknown.
-public func costOfCodexTurn(_ t: CodexTurn) -> Double {
-    let p = codexPricing(forModel: t.model)
+public func costOfCodexTurn(_ t: CodexTurn, priceBook: PriceBook?) -> Double? {
+    guard let p = priceBook?.price(forModel: t.model) else { return nil }
     if t.inputTokens == 0 && t.outputTokens == 0 && t.totalTokens > 0 {
-        return Double(t.totalTokens) * p.input / 1_000_000
+        return Double(t.totalTokens) * p.input
     }
-    let uncached = Double(max(0, t.inputTokens - t.cachedInputTokens))
-    let cached = Double(t.cachedInputTokens)
-    let output = Double(t.outputTokens)
-    return (uncached * p.input + cached * p.cachedInput + output * p.output) / 1_000_000
+    return requestCost(p, input: t.inputTokens, cachedInput: t.cachedInputTokens,
+                       output: t.outputTokens, cacheWrite5m: 0, cacheWrite1h: 0)
 }
 
 // MARK: - Monthly budget barometer
@@ -119,4 +62,10 @@ public func formatCost(_ dollars: Double) -> String {
     case ..<100: return String(format: "$%.1f", dollars)
     default:     return String(format: "$%.0f", dollars.rounded())
     }
+}
+
+/// A dollar figure that may exclude models with no known price: those totals
+/// are lower bounds, so they read "≥$1.05" instead of passing as exact.
+public func formatCost(_ dollars: Double, lowerBound: Bool) -> String {
+    lowerBound ? "≥" + formatCost(dollars) : formatCost(dollars)
 }

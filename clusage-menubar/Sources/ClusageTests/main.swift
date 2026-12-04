@@ -399,46 +399,204 @@ func testAggregateCodexUsage() {
     expect(empty.lastActivity == nil, "codex agg: empty input → nil lastActivity")
 }
 
+/// Small hand-written stand-in for LiteLLM's model_prices_and_context_window.json.
+/// It carries the shapes the filter must keep (standard rates, `_above_<N>k_tokens`
+/// tiers, the 1-hour cache-write rate) and the ones it must drop (other providers,
+/// slash-prefixed hosted copies, non-chat modes, batch/flex/priority variants).
+let litellmFixture = """
+{
+  "sample_spec": {"max_tokens": "LEGACY", "input_cost_per_token": 0.0},
+  "gpt-5.6-luna": {"litellm_provider": "openai", "mode": "chat",
+    "input_cost_per_token": 2e-7, "output_cost_per_token": 1.2e-6, "cache_read_input_token_cost": 2e-8,
+    "input_cost_per_token_batches": 1e-7, "output_cost_per_token_batches": 6e-7},
+  "gpt-5.6-sol": {"litellm_provider": "openai", "mode": "responses",
+    "input_cost_per_token": 5e-6, "output_cost_per_token": 3e-5, "cache_read_input_token_cost": 5e-7,
+    "input_cost_per_token_above_272k_tokens": 1e-5, "output_cost_per_token_above_272k_tokens": 4.5e-5,
+    "cache_read_input_token_cost_above_272k_tokens": 1e-6,
+    "input_cost_per_token_priority": 1e-5, "output_cost_per_token_flex": 1.5e-5,
+    "input_cost_per_token_above_272k_tokens_priority": 2e-5},
+  "gpt-5.4": {"litellm_provider": "openai", "mode": "chat",
+    "input_cost_per_token": 2.5e-6, "output_cost_per_token": 1.5e-5, "cache_read_input_token_cost": 2.5e-7},
+  "gpt-5.4-mini": {"litellm_provider": "openai", "mode": "chat",
+    "input_cost_per_token": 7.5e-7, "output_cost_per_token": 4.5e-6, "cache_read_input_token_cost": 7.5e-8},
+  "claude-sonnet-x": {"litellm_provider": "anthropic", "mode": "chat",
+    "input_cost_per_token": 3e-6, "output_cost_per_token": 1.5e-5, "cache_read_input_token_cost": 3e-7,
+    "cache_creation_input_token_cost": 3.75e-6, "cache_creation_input_token_cost_above_1hr": 6e-6,
+    "input_cost_per_token_above_200k_tokens": 6e-6, "output_cost_per_token_above_200k_tokens": 2.25e-5,
+    "cache_creation_input_token_cost_above_1hr_above_200k_tokens": 1.2e-5,
+    "cache_creation_input_token_cost_above_12hr": 9e-6, "input_cost_per_token_ultrafast": 1e-5,
+    "input_cost_per_token_decisions": 1e-5},
+  "azure/gpt-5.6-luna": {"litellm_provider": "openai", "mode": "chat",
+    "input_cost_per_token": 9e-7, "output_cost_per_token": 9e-6},
+  "gpt-image-1": {"litellm_provider": "openai", "mode": "image_generation",
+    "input_cost_per_token": 5e-6, "output_cost_per_token": 4e-5},
+  "gemini-2.5-pro": {"litellm_provider": "gemini", "mode": "chat",
+    "input_cost_per_token": 1e-6, "output_cost_per_token": 1e-5},
+  "gpt-no-output": {"litellm_provider": "openai", "mode": "chat", "input_cost_per_token": 1e-6}
+}
+"""
+
+let priceFixtureDate = Date(timeIntervalSince1970: 1_790_000_000)
+
+func fixturePriceBook() -> PriceBook {
+    PriceBook.filter(litellmJSON: Data(litellmFixture.utf8), fetchedAt: priceFixtureDate, etag: "\"abc\"")!
+}
+
+func testPriceBookFilter() {
+    let book = fixturePriceBook()
+    expectEqual(Set(book.models.keys),
+                ["gpt-5.6-luna", "gpt-5.6-sol", "gpt-5.4", "gpt-5.4-mini", "claude-sonnet-x"],
+                "price filter: only openai/anthropic bare-key chat/responses models with input+output rates")
+    expectEqual(book.etag, "\"abc\"", "price filter: etag carried through")
+    expectEqual(book.fetchedAt, priceFixtureDate, "price filter: fetchedAt carried through")
+
+    let luna = book.models["gpt-5.6-luna"]!
+    expectEqual(luna.input, 2e-7, "price filter: input rate")
+    expectEqual(luna.output, 1.2e-6, "price filter: output rate")
+    expectEqual(luna.cacheRead, 2e-8, "price filter: cache read rate")
+    expect(luna.cacheWrite5m == nil && luna.cacheWrite1h == nil, "price filter: absent cache-write rates stay nil")
+    expect(luna.tiers.isEmpty, "price filter: batch variants are not tiers")
+
+    let sol = book.models["gpt-5.6-sol"]!
+    expectEqual(sol.tiers.count, 1, "price filter: one tier for the 272k variants; priority variants dropped")
+    expectEqual(sol.tiers.first?.aboveTokens, 272_000, "price filter: _above_272k_tokens → 272,000")
+    expectEqual(sol.tiers.first?.input, 1e-5, "price filter: tier input rate")
+    expectEqual(sol.tiers.first?.output, 4.5e-5, "price filter: tier output rate")
+    expectEqual(sol.tiers.first?.cacheRead, 1e-6, "price filter: tier cache read rate")
+
+    let claude = book.models["claude-sonnet-x"]!
+    expectEqual(claude.cacheWrite5m, 3.75e-6, "price filter: 5-minute cache-write rate")
+    expectEqual(claude.cacheWrite1h, 6e-6, "price filter: _above_1hr is the 1-hour cache-write rate")
+    expectEqual(claude.tiers.count, 1, "price filter: _above_1hr_above_200k, _above_12hr, ultrafast, decisions are dropped")
+    expectEqual(claude.tiers.first?.aboveTokens, 200_000, "price filter: 200k tier threshold")
+    expect(claude.tiers.first?.cacheWrite5m == nil, "price filter: a tier keeps only the rates the file gives it")
+
+    // Fail closed: nothing usable must never become a cache.
+    func filtered(_ s: String) -> PriceBook? {
+        PriceBook.filter(litellmJSON: Data(s.utf8), fetchedAt: priceFixtureDate, etag: nil)
+    }
+    expect(filtered("") == nil, "price filter: empty body → nil")
+    expect(filtered("not json") == nil, "price filter: malformed → nil")
+    expect(filtered(String(litellmFixture.dropLast(40))) == nil, "price filter: truncated file → nil")
+    expect(filtered("[1,2,3]") == nil, "price filter: non-object root → nil")
+    expect(filtered("{}") == nil, "price filter: empty object → nil")
+    expect(filtered("{\"gemini\": {\"litellm_provider\": \"gemini\", \"mode\": \"chat\", \"input_cost_per_token\": 1, \"output_cost_per_token\": 1}}") == nil,
+           "price filter: zero qualifying entries → nil")
+}
+
+func testPriceBookCodableAndFreshness() {
+    let book = fixturePriceBook()
+    let data = try! JSONEncoder().encode(book)
+    expectEqual(try? JSONDecoder().decode(PriceBook.self, from: data), book, "price book: Codable round trip")
+    expect((try? JSONDecoder().decode(PriceBook.self, from: Data("{\"models\": 3}".utf8))) == nil,
+           "price book: an older or corrupt cache shape fails to decode")
+
+    let t = priceFixtureDate
+    expect(book.isFresh(now: t.addingTimeInterval(23 * 3600)), "price book: under 24h is fresh")
+    expect(!book.isFresh(now: t.addingTimeInterval(25 * 3600)), "price book: over 24h is stale")
+    expect(book.isFresh(now: t.addingTimeInterval(-3600)), "price book: a fetchedAt in the future counts as fresh, not stale")
+}
+
 func testCodexPricing() {
     let (cal, now) = codexTestCalendar()
+    let book = fixturePriceBook()
 
-    // Assert the RESOLUTION contract against the table, not against literal
-    // prices: re-pinning constants here would break the suite on every
-    // legitimate price update without testing any behaviour.
-    expectEqual(codexPricing(forModel: "gpt-5.6-luna"), codexPricingTable["gpt-5.6-luna"]!,
-                "codex pricing: exact table hit")
-    expectEqual(codexPricing(forModel: "gpt-5.6-luna-2026-09-01"), codexPricingTable["gpt-5.6-luna"]!,
-                "codex pricing: prefix match on dated variant")
-    expectEqual(codexPricing(forModel: "codex-auto-review"), codexFallbackPricing, "codex pricing: unknown model → fallback")
-    expectEqual(codexPricing(forModel: nil), codexFallbackPricing, "codex pricing: nil model → fallback")
+    // Resolution contract: exact key, then longest prefix, otherwise nil. There is
+    // no fallback rate; a guess would silently mis-price a model nobody has priced.
+    expectEqual(book.price(forModel: "gpt-5.6-luna"), book.models["gpt-5.6-luna"], "pricing: exact hit")
+    expectEqual(book.price(forModel: "gpt-5.6-luna-2026-09-01"), book.models["gpt-5.6-luna"],
+                "pricing: prefix match on a dated variant")
+    expect(book.price(forModel: "codex-auto-review") == nil, "pricing: unknown model → nil")
+    expect(book.price(forModel: nil) == nil, "pricing: nil model → nil")
+    expect(book.price(forModel: "") == nil, "pricing: empty model → nil")
+    // "gpt-5.4-mini-…" prefixes both "gpt-5.4-mini" and "gpt-5.4"; Dictionary
+    // order is randomized per process, so only longest-match-wins is stable.
+    expectEqual(book.price(forModel: "gpt-5.4-mini-2026-08-01"), book.models["gpt-5.4-mini"],
+                "pricing: ambiguous prefix resolves to the longest match")
+    expectEqual(book.price(forModel: "gpt-5.4-2026-08-01"), book.models["gpt-5.4"],
+                "pricing: shorter prefix still resolves when it is the longest match")
 
-    // Ambiguous prefix: this name matches BOTH "gpt-5.4-mini" and "gpt-5.4".
-    // Dictionary iteration order is randomized per process, so a first-match
-    // scan returned either one depending on the launch (a 3.3x price swing);
-    // longest-match-wins is deterministic by construction.
-    expectEqual(codexPricing(forModel: "gpt-5.4-mini-2026-08-01"), codexPricingTable["gpt-5.4-mini"]!,
-                "codex pricing: ambiguous prefix resolves to the longest match")
-    expectEqual(codexPricing(forModel: "gpt-5.4-2026-08-01"), codexPricingTable["gpt-5.4"]!,
-                "codex pricing: shorter prefix still resolves when it is the longest match")
+    // requestCost: input includes the cached portion.
+    let luna = book.models["gpt-5.6-luna"]!
+    expect(abs(requestCost(luna, input: 2_000_000, cachedInput: 1_000_000, output: 1_000_000,
+                           cacheWrite5m: 0, cacheWrite1h: 0) - 1.42) < 1e-9,
+           "request cost: luna uncached/cached/output split")
+    let sol = book.models["gpt-5.6-sol"]!
+    expect(abs(requestCost(sol, input: 200_000, cachedInput: 0, output: 100_000,
+                           cacheWrite5m: 0, cacheWrite1h: 0) - 4.0) < 1e-9,
+           "request cost: sol base rates (0.2M×$5 + 0.1M×$30)")
+    // Exactly at the threshold is not above it; one token past reprices the whole request.
+    expect(abs(requestCost(sol, input: 272_000, cachedInput: 0, output: 0,
+                           cacheWrite5m: 0, cacheWrite1h: 0) - 1.36) < 1e-9,
+           "request cost: input equal to the tier threshold stays at the base rate")
+    expect(abs(requestCost(sol, input: 300_000, cachedInput: 100_000, output: 10_000,
+                           cacheWrite5m: 0, cacheWrite1h: 0) - (200_000 * 1e-5 + 100_000 * 1e-6 + 10_000 * 4.5e-5)) < 1e-9,
+           "request cost: above the threshold the tier rates replace the base rates")
+    // A model with no cache-read rate bills cached tokens as ordinary input.
+    let claude = book.models["claude-sonnet-x"]!
+    expect(abs(requestCost(claude, input: 1_000, cachedInput: 0, output: 1_000,
+                           cacheWrite5m: 1_000_000, cacheWrite1h: 1_000_000) - (0.003 + 0.015 + 3.75 + 6.0)) < 1e-9,
+           "request cost: 5-minute and 1-hour cache writes use their own rates")
+    // Tier lacks cacheWrite rates → the base cache-write rate applies, not zero.
+    expect(abs(requestCost(claude, input: 250_000, cachedInput: 0, output: 0,
+                           cacheWrite5m: 1_000, cacheWrite1h: 0) - (250_000 * 6e-6 + 1_000 * 3.75e-6)) < 1e-9,
+           "request cost: a tier without a cache-write rate falls back to the base one")
+    let noCacheRates = ModelPrice(input: 1e-6, output: 2e-6)
+    expect(abs(requestCost(noCacheRates, input: 1_000_000, cachedInput: 1_000_000, output: 0,
+                           cacheWrite5m: 1_000_000, cacheWrite1h: 1_000_000) - 3.0) < 1e-9,
+           "request cost: absent cache rates fall back to the input rate")
 
-    // 1M uncached input + 1M cached + 1M output on luna: 0.20 + 0.02 + 1.20 = 1.42
+    // Turn cost (Codex): component-less totals are priced at the input rate.
     let lunaTurn = CodexTurn(timestamp: now, inputTokens: 2_000_000, cachedInputTokens: 1_000_000,
                              outputTokens: 1_000_000, totalTokens: 3_000_000, model: "gpt-5.6-luna")
-    expect(abs(costOfCodexTurn(lunaTurn) - 1.42) < 0.0001, "codex cost: luna uncached/cached/output split")
-
-    let solTurn = CodexTurn(timestamp: now, inputTokens: 500_000, cachedInputTokens: 0,
-                            outputTokens: 100_000, totalTokens: 600_000, model: "gpt-5.6-sol")
-    expect(abs(costOfCodexTurn(solTurn) - 4.0) < 0.0001, "codex cost: sol (0.5M×$4 + 0.1M×$20 = $4)")
-
+    expect(abs((costOfCodexTurn(lunaTurn, priceBook: book) ?? -1) - 1.42) < 1e-9, "codex cost: luna turn")
     let degenTurn = CodexTurn(timestamp: now, inputTokens: 0, cachedInputTokens: 0,
                               outputTokens: 0, totalTokens: 1_000_000, model: "gpt-5.6-luna")
-    expect(abs(costOfCodexTurn(degenTurn) - 0.20) < 0.0001,
+    expect(abs((costOfCodexTurn(degenTurn, priceBook: book) ?? -1) - 0.20) < 1e-9,
            "codex cost: component-less total priced at input rate (ambient sessions)")
+    let mystery = CodexTurn(timestamp: now, inputTokens: 10, cachedInputTokens: 0,
+                            outputTokens: 10, totalTokens: 20, model: "codex-auto-review")
+    expect(costOfCodexTurn(mystery, priceBook: book) == nil, "codex cost: unknown model has no cost")
+    expect(costOfCodexTurn(lunaTurn, priceBook: nil) == nil, "codex cost: no price book has no cost")
 
-    let costSummary = aggregateCodexUsage(turnsBySession: ["s.jsonl": [lunaTurn, solTurn]], now: now, calendar: cal)
-    expect(abs(costSummary.todayCost - 5.42) < 0.0001, "codex cost: aggregate today cost sums turns")
-    expectEqual(costSummary.perModel.count, 2, "codex cost: per-model breakdown has both models")
-    expectEqual(costSummary.perModel.first?.model, "gpt-5.6-sol", "codex cost: per-model sorted by cost desc")
+    // Aggregation.
+    let solTurn = CodexTurn(timestamp: now, inputTokens: 200_000, cachedInputTokens: 0,
+                            outputTokens: 100_000, totalTokens: 300_000, model: "gpt-5.6-sol")
+    let priced = aggregateCodexUsage(turnsBySession: ["s.jsonl": [lunaTurn, solTurn]],
+                                     priceBook: book, now: now, calendar: cal)
+    expect(priced.pricesAvailable, "codex agg: pricesAvailable with a book")
+    expect(abs(priced.todayCost - 5.42) < 1e-9, "codex agg: today cost sums priced turns")
+    expectEqual(priced.unpricedModelCount, 0, "codex agg: nothing unpriced")
+    expect(!priced.todayHasUnpriced && !priced.last7DaysHasUnpriced, "codex agg: no lower-bound flags")
+    expectEqual(priced.perModel.count, 2, "codex agg: per-model breakdown has both models")
+    expectEqual(priced.perModel.first?.model, "gpt-5.6-sol", "codex agg: per-model sorted by cost desc")
+
+    // An unpriced model: tokens count, cost does not, totals become lower bounds.
+    let mixed = aggregateCodexUsage(turnsBySession: ["s.jsonl": [lunaTurn, mystery, mystery]],
+                                    priceBook: book, now: now, calendar: cal)
+    expect(abs(mixed.todayCost - 1.42) < 1e-9, "codex agg: unpriced turns add no cost")
+    expectEqual(mixed.todayTotal, 3_000_040, "codex agg: unpriced turns still count as tokens")
+    expectEqual(mixed.unpricedModelCount, 1, "codex agg: the same unpriced model counts once")
+    expect(mixed.todayHasUnpriced && mixed.last7DaysHasUnpriced && mixed.last30DaysHasUnpriced
+           && mixed.monthToDateHasUnpriced, "codex agg: every window containing it is a lower bound")
+    let unpricedRow = mixed.perModel.first { $0.model == "codex-auto-review" }
+    expect(unpricedRow != nil && unpricedRow?.cost == nil, "codex agg: unpriced model row has no cost")
+    expectEqual(mixed.perModel.last?.model, "codex-auto-review", "codex agg: unpriced rows sort after priced ones")
+
+    // A model outside a window does not make that window a lower bound.
+    let old = CodexTurn(timestamp: cal.date(byAdding: .day, value: -20, to: now)!, inputTokens: 5, cachedInputTokens: 0,
+                        outputTokens: 5, totalTokens: 10, model: "codex-auto-review")
+    let aged = aggregateCodexUsage(turnsBySession: ["s.jsonl": [lunaTurn, old]], priceBook: book, now: now, calendar: cal)
+    expect(!aged.todayHasUnpriced && !aged.last7DaysHasUnpriced, "codex agg: old unpriced turn leaves today/7d exact")
+    expect(aged.last30DaysHasUnpriced, "codex agg: but the 30-day total is a lower bound")
+
+    // No price book at all: tokens only, and the summary says why costs are absent.
+    let none = aggregateCodexUsage(turnsBySession: ["s.jsonl": [lunaTurn]], priceBook: nil, now: now, calendar: cal)
+    expect(!none.pricesAvailable, "codex agg: no book → pricesAvailable false")
+    expectEqual(none.todayTotal, 3_000_000, "codex agg: no book still counts tokens")
+    expectEqual(none.todayCost, 0, "codex agg: no book → zero cost")
+    expectEqual(none.unpricedModelCount, 0, "codex agg: no book does not report per-model unpriced counts")
+    expect(none.perModel.first?.cost == nil, "codex agg: no book → no per-model cost")
 }
 
 func testBudgetBarometer() {
@@ -1329,7 +1487,7 @@ func testCodexUsageCard() {
         aggregateCodexUsage(turnsBySession: ["a.jsonl": [
             CodexTurn(timestamp: now.addingTimeInterval(-3600), inputTokens: inputTokens, cachedInputTokens: 0,
                       outputTokens: 0, totalTokens: inputTokens, model: "gpt-5.6-sol")]],
-            now: now, calendar: cal)
+            priceBook: fixturePriceBook(), now: now, calendar: cal)
     }
     func has(_ card: UsageCard, _ match: (UsageCardBlock) -> Bool) -> Bool { card.blocks.contains(where: match) }
     let light = summary(inputTokens: 1_000_000)
@@ -1366,10 +1524,10 @@ func testCodexUsageCard() {
                                 budget: 100, updatedAt: now, now: now, calendar: cal, locale: en)
     expectEqual(meters(budget).first?.title, "Monthly budget", "codex card: budget meter without a limit")
     expectEqual(meters(budget).first?.subtitle, "personal target", "codex card: budget says it is not a provider cap")
-    // 50M sol input tokens ≈ $200 against a $150 target.
+    // 50M sol input tokens, each request above the 272K tier ($10/M) = $500 against a $150 target.
     let over = codexUsageCard(summary: summary(inputTokens: 50_000_000), scanFailed: false, plan: nil,
                               planFailureReason: nil, budget: 150, updatedAt: now, now: now, calendar: cal, locale: en)
-    expectEqual(meters(over).first?.status?.text, "$50 over budget", "codex card: overshoot in whole dollars")
+    expectEqual(meters(over).first?.status?.text, "$350 over budget", "codex card: overshoot in whole dollars")
 
     let failed = codexUsageCard(summary: nil, scanFailed: true, plan: nil, planFailureReason: "no_token",
                                 budget: 100, updatedAt: now, now: now)
@@ -1377,6 +1535,49 @@ func testCodexUsageCard() {
            "codex card: a missing token explains the absent credits meter")
     expect(has(failed) { if case .callout(let c) = $0 { return c.text == "Codex usage unavailable" }; return false },
            "codex card: scan failure callout")
+
+    // Pricing states. Token counts always show; dollar figures only when they are real.
+    func stats(_ card: UsageCard) -> [UsageStat] {
+        for b in card.blocks { if case .stats(let s) = b { return s } }
+        return []
+    }
+    func notes(_ card: UsageCard) -> [String] {
+        card.blocks.compactMap { if case .note(let n) = $0 { return n }; return nil }
+    }
+    let mysteryTurn = CodexTurn(timestamp: now.addingTimeInterval(-60), inputTokens: 1_000, cachedInputTokens: 0,
+                                outputTokens: 0, totalTokens: 1_000, model: "codex-auto-review")
+    let solTurn = CodexTurn(timestamp: now.addingTimeInterval(-3600), inputTokens: 1_000_000, cachedInputTokens: 0,
+                            outputTokens: 0, totalTokens: 1_000_000, model: "gpt-5.6-sol")
+    let lowerBound = aggregateCodexUsage(turnsBySession: ["a.jsonl": [solTurn, mysteryTurn]],
+                                         priceBook: fixturePriceBook(), now: now, calendar: cal)
+    let lbCard = codexUsageCard(summary: lowerBound, scanFailed: false, plan: nil, planFailureReason: nil,
+                                budget: 100, updatedAt: now, now: now, calendar: cal, locale: en)
+    expectEqual(stats(lbCard).first?.value, "≥$10.0", "codex card: a total with an unpriced model is a lower bound")
+    expect(notes(lbCard).contains("1 model has no known price"), "codex card: singular unpriced-model note")
+    expectEqual(meters(lbCard).first?.valueText, "≥$10.0 of $100", "codex card: the budget meter shows the lower bound too")
+    let twoUnpriced = aggregateCodexUsage(
+        turnsBySession: ["a.jsonl": [solTurn, mysteryTurn,
+            CodexTurn(timestamp: now.addingTimeInterval(-30), inputTokens: 1, cachedInputTokens: 0,
+                      outputTokens: 0, totalTokens: 1, model: "other-unknown")]],
+        priceBook: fixturePriceBook(), now: now, calendar: cal)
+    let twoCard = codexUsageCard(summary: twoUnpriced, scanFailed: false, plan: nil, planFailureReason: nil,
+                                 budget: 100, updatedAt: now, now: now, calendar: cal, locale: en)
+    expect(notes(twoCard).contains("2 models have no known price"), "codex card: plural unpriced-model note")
+    let exactCard = codexUsageCard(summary: light, scanFailed: false, plan: nil, planFailureReason: nil,
+                                   budget: 100, updatedAt: now, now: now, calendar: cal, locale: en)
+    expectEqual(stats(exactCard).first?.value, "$10.0", "codex card: fully priced totals have no ≥")
+    expect(!notes(exactCard).contains { $0.contains("no known price") }, "codex card: no unpriced note when all priced")
+
+    let unpriced = aggregateCodexUsage(turnsBySession: ["a.jsonl": [solTurn]], priceBook: nil, now: now, calendar: cal)
+    for (status, text) in [(PricingStatus.loading, "Loading prices…"), (.unavailable, "Pricing unavailable")] {
+        let c = codexUsageCard(summary: unpriced, scanFailed: false, plan: nil, planFailureReason: nil,
+                               budget: 100, updatedAt: now, now: now, calendar: cal, locale: en, pricing: status)
+        expect(notes(c).contains(text), "codex card: \(text) note")
+        expectEqual(stats(c).first?.value, "–", "codex card: \(text) leaves no invented dollar figure")
+        expectEqual(stats(c).first?.detail, "1M tokens", "codex card: \(text) still shows token counts")
+        expect(!has(c) { if case .dailyChart = $0 { return true }; return false }, "codex card: no cost chart without prices")
+        expect(meters(c).isEmpty, "codex card: no budget meter without prices")
+    }
 }
 
 // MARK: - Run all tests
@@ -1396,6 +1597,8 @@ testRefreshIntervalNormalize()
 testParseCodexTokenCountLine()
 testParseCodexModelAndLimitLines()
 testAggregateCodexUsage()
+testPriceBookFilter()
+testPriceBookCodableAndFreshness()
 testCodexPricing()
 testBudgetBarometer()
 testFormatCostAndTokens()

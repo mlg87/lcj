@@ -133,8 +133,10 @@ final class CodexScanner: @unchecked Sendable {
 
     // MARK: - Scan
 
-    /// Blocking scan — call off the main thread.
-    func scan(now: Date = Date()) -> CodexScanState {
+    /// Blocking scan — call off the main thread. `priceBook` is applied at
+    /// aggregation time only: the per-file cache holds tokens, never dollars, so
+    /// new prices re-price history with a cheap re-scan instead of a re-parse.
+    func scan(priceBook: PriceBook?, now: Date = Date()) -> CodexScanState {
         loadCacheIfNeeded()
         let fm = FileManager.default
         let roots = Self.sessionRoots().filter { fm.fileExists(atPath: $0.path) }
@@ -188,6 +190,7 @@ final class CodexScanner: @unchecked Sendable {
         let summary = aggregateCodexUsage(
             turnsBySession: turnsBySession,
             limitStatus: newestLimit?.status,
+            priceBook: priceBook,
             now: now)
         return .ok(summary, updatedAt: now)
     }

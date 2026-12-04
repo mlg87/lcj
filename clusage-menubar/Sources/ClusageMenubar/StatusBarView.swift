@@ -642,7 +642,8 @@ final class StatusBarView: NSView {
                                  text: "\(left)% left\(reset)",
                                  band: band(forPercent: plan.usedPercent))]
         }
-        guard let s = codexSummary else {
+        // No prices (still loading, or unavailable): there is no dollar spend to compare to the budget.
+        guard let s = codexSummary, s.pricesAvailable else {
             return [RemainingRow(label: "Mo", remaining: nil, text: "– · ↻–", band: nil)]
         }
         let mtd = s.monthToDateCost
@@ -811,7 +812,7 @@ final class StatusBarView: NSView {
                     name: "GPT", week: plan.usedPercent, dashed: nil,
                     valueText: "\(budgetMonthLabel(resetsAt: plan.resetsAt)) \(plan.usedPercent)% · \(used)",
                     resetsAt: plan.resetsAt, resetApplies: !isMonthBoundaryReset(plan.resetsAt)))
-            } else if let summary = codexSummary {
+            } else if let summary = codexSummary, summary.pricesAvailable {
                 let month = budgetFillPercent(monthCost: summary.monthToDateCost, budget: codexBudget)
                 rows.append(CenterDashRow(
                     name: "GPT", week: month, dashed: nil,
@@ -1048,7 +1049,7 @@ final class StatusBarView: NSView {
             monthPercent = plan.usedPercent
             monthColor = fillColor(for: plan.usedPercent)
             monthReset = menuBarShortDate(plan.resetsAt)
-        } else if let s = codexSummary {
+        } else if let s = codexSummary, s.pricesAvailable {
             let mtd = s.monthToDateCost
             month = codexShowsDollars ? formatCost(mtd) : formatTokens(s.monthToDateTotal)
             monthPercent = budgetFillPercent(monthCost: mtd, budget: codexBudget)
@@ -1066,9 +1067,11 @@ final class StatusBarView: NSView {
                                 monthPercent: monthPercent, monthColor: monthColor,
                                 monthReset: monthReset)
         }
+        // Without prices a dollar column would read $0.00; token counts stay true.
+        let dollars = codexShowsDollars && s.pricesAvailable
         return CodexDisplay(
-            day:  codexShowsDollars ? formatCost(s.todayCost)     : formatTokens(s.todayTotal),
-            week: codexShowsDollars ? formatCost(s.last7DaysCost) : formatTokens(s.last7DaysTotal),
+            day:  dollars ? formatCost(s.todayCost)     : formatTokens(s.todayTotal),
+            week: dollars ? formatCost(s.last7DaysCost) : formatTokens(s.last7DaysTotal),
             month: month,
             monthPercent: monthPercent, monthColor: monthColor,
             monthReset: monthReset)

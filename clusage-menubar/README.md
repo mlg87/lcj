@@ -136,14 +136,30 @@ and no session-log scan — and is refreshed the moment you turn it back on.
 Codex business/credit plans never expose 5h/weekly percent windows or a credit
 balance to the client (`rate_limits.primary/secondary` and `credits.balance` are
 null in every session log), so cost-from-tokens is the honest usage signal.
-Each turn's `last_token_usage` (the per-turn delta) is priced at OpenAI's
-**standard API tier** (`Sources/ClusageCore/CodexPricing.swift`, rates from
-developers.openai.com/api/docs/pricing, checked 2026-09-11): uncached input at the
-input rate, cached input at the cached rate, output at the output rate. Model
-attribution comes from each session's `turn_context` lines (falling back to
-`session_meta.base_instructions.provenance.model` for ambient Codex Desktop
-sessions); unknown models use the mid-tier rate. Treat the numbers as
-API-equivalent estimates, not a bill — credit-plan internal rates may differ.
+Each turn's `last_token_usage` (the per-turn delta) is priced at the **standard
+API tier** using live prices from [LiteLLM](https://github.com/BerriAI/litellm)'s
+`model_prices_and_context_window.json`: uncached input at the input rate, cached
+input at the cache-read rate, output at the output rate, and a request whose
+input is over a model's long-context threshold (for example 272K tokens) at that
+tier's rates. Model attribution comes from each session's `turn_context` lines
+(falling back to `session_meta.base_instructions.provenance.model` for ambient
+Codex Desktop sessions). Treat the numbers as API-equivalent estimates, not a
+bill — credit-plan internal rates may differ.
+
+Prices are fetched at launch, filtered to OpenAI and Anthropic standard-tier chat
+models (about 100 KB), and cached in
+`~/Library/Application Support/Clusage/litellm-prices-v1.json`. The cache is used
+for 24 hours before the next request; a `304 Not Modified` just renews it, and a
+failed or unreadable download never replaces a good cache. There is no price table
+in the app and no guessed rate:
+
+- A model with no price is shown with its tokens but no cost, is left out of
+  dollar totals, and any total that leaves one out reads as a lower bound
+  (`≥$1.05`) with a note "N models have no known price".
+- Before the first download finishes the card says "Loading prices…". If the
+  download fails and there is no cache it says "Pricing unavailable". Token
+  counts show either way, and the menu bar falls back to tokens for the `1D` /
+  `7D` cells.
 
 The scanner covers a 32-day window and keeps a per-file `(mtime, size)` parse
 cache in `~/Library/Application Support/Clusage/`, so only the first-ever scan
@@ -330,6 +346,11 @@ same internal API the claude.ai usage page calls. This is an **undocumented, int
 endpoint** and may change or disappear without notice. Clusage degrades gracefully
 (shows "–" bars) whenever it becomes unavailable. Usage-based orgs get a `spend`
 object (monthly budget) in place of the 5-hour/weekly buckets. Use is at your own discretion.
+
+**Hosts contacted.** `claude.ai` (usage), `chatgpt.com` (Codex monthly limit, only
+when Codex is installed) and `raw.githubusercontent.com` (one `GET` of LiteLLM's public
+price file at most once per 24 hours, only when Codex is installed and shown; it
+carries no cookie, token or other user data). The Sparkle update feed is a separate, existing request. Everything else (session logs, costs) is computed locally.
 
 ---
 
