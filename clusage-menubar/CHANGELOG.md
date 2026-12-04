@@ -5,6 +5,14 @@ All notable changes to clusage-menubar.
 Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 Versioning: [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.12.0](https://github.com/mlg87/lcj/compare/clusage-menubar-v0.11.0...clusage-menubar-v0.12.0) (2026-12-04)
+
+
+### Features
+
+* **clusage-menubar:** week-first display for plans without a 5-hour limit ([5d0d7ae](https://github.com/mlg87/lcj/commit/5d0d7ae0a88619a284f635264672751483c35e05))
+* **clusage-menubar:** week-first display for plans without a 5-hour limit ([b35e26d](https://github.com/mlg87/lcj/commit/b35e26dd20e3219e00fb1de9211d7ff4126dfd8e))
+
 ## [0.11.0](https://github.com/mlg87/lcj/compare/clusage-menubar-v0.10.0...clusage-menubar-v0.11.0) (2026-12-03)
 
 
