@@ -23,6 +23,10 @@
 /// weekly limit as a solid fill, the five-hour limit as a dashed overlay, then
 /// compact W/H values and a reset countdown.
 ///
+/// A Claude plan with no five-hour limit (claudeWeeklyOnly) builds every layout
+/// around the week instead: the 5h cells give way to a weekly pace verdict, and
+/// Center Dash's dashes mark where an even burn through the week would be.
+///
 /// Rendering is pure NSColor / NSBezierPath so it adapts automatically to light/dark
 /// menu bar appearance (all colors are dynamic NSColor semantics).
 
@@ -67,7 +71,13 @@ final class StatusBarView: NSView {
 
     // MARK: - State
 
-    var snapshot: UsageSnapshot?
+    var snapshot: UsageSnapshot? {
+        didSet { if let snapshot { claudeWeeklyOnly = snapshot.isWeeklyOnly } }
+    }
+    /// Whether the last successful response described a plan with no 5-hour limit. Held through
+    /// failed fetches (snapshot nil) so a network blip does not bring the 5h dashes back; the next
+    /// successful response decides again, which is all a plan change needs.
+    private(set) var claudeWeeklyOnly = false
     var resetDate: Date?   // session.resetsAt — shown in the bottom-left cell
     var isDegraded = false
 
@@ -75,6 +85,11 @@ final class StatusBarView: NSView {
     /// them in every menu bar style. Same condition as the dropdown card.
     private var spendOnly: Spend? {
         isDegraded ? nil : snapshot?.spendOnly
+    }
+
+    /// The snapshot the layouts may read values from: none while the last fetch failed.
+    private var liveSnapshot: UsageSnapshot? {
+        isDegraded ? nil : snapshot
     }
 
     // Codex column state (see CodexScanner / CodexPlanFetcher / CodexDisplayStore)
@@ -156,8 +171,8 @@ final class StatusBarView: NSView {
         var w: CGFloat = 4   // 2pt inset on each side
         if showsClaudeColumn {
             w += glyphBlockW
-            if spendOnly != nil {
-                w += cellGridWidth(spendGridColumns())
+            if let cols = claudeCellGridColumns() {
+                w += cellGridWidth(cols)
             } else {
                 let m = gridMetrics()
                 w += m.leftColW + sepUnit + m.rightColW
@@ -240,8 +255,8 @@ final class StatusBarView: NSView {
         if showsClaudeColumn {
             drawClaudeIcon(center: NSPoint(x: x + iconColumnW() / 2, y: midY))
             x += glyphBlockW
-            if spendOnly != nil {
-                x = drawCellGrid(spendGridColumns(), x: x, topY: topY, botY: botY)
+            if let cols = claudeCellGridColumns() {
+                x = drawCellGrid(cols, x: x, topY: topY, botY: botY)
             } else {
                 let e = entriesForDisplay()
                 let m = gridMetrics()
@@ -468,6 +483,37 @@ final class StatusBarView: NSView {
             used: "\(wholeAmount(spend, spend.usedMinor)) / \(wholeAmount(spend, spend.limitMinor))")
     }
 
+    /// Claude blocks drawn as a generic cell grid instead of the bespoke 5H/RESETS │ WK/F grid:
+    /// the usage-based budget, or the week on a plan with no five-hour limit. nil → bespoke grid.
+    private func claudeCellGridColumns() -> [GridColumn]? {
+        if spendOnly != nil { return spendGridColumns() }
+        if claudeWeeklyOnly { return weeklyOnlyGridColumns() }
+        return nil
+    }
+
+    /// WK gauge over RESETS, then the model-scoped week over PACE (or PACE alone).
+    /// Pace text stays label colour: the grid never tints text, the words carry the state.
+    private func weeklyOnlyGridColumns() -> [GridColumn] {
+        let snap = liveSnapshot
+        let binding = snap?.bindingWeekly
+        func gauge(_ bucket: Bucket?) -> GridCell {
+            guard let b = bucket else { return .gauge(percent: 0, text: "–", color: .labelColor) }
+            return .gauge(percent: b.percent, text: "\(b.percent)%", color: fillColor(for: b.percent))
+        }
+        let reset = binding?.resetsAt.map { menuDetailTime($0) } ?? "–"
+        let pace = GridCell.text(menuBarWeeklyPace(binding, now: renderDate).text, tint: .labelColor)
+        var cols = [GridColumn(topLabel: menuBarShortLabel("WEEK"), bottomLabel: Self.resetLabel,
+                               top: gauge(snap?.weeklyAll), bottom: .text(reset, tint: .labelColor),
+                               leading: true)]
+        if let scoped = snap?.weeklyScoped {
+            cols.append(GridColumn(topLabel: menuBarShortLabel(scoped.label), bottomLabel: "PACE",
+                                   top: gauge(scoped), bottom: pace, leading: true))
+        } else {
+            cols.append(GridColumn(topLabel: "PACE", bottomLabel: "", top: pace, bottom: .empty, leading: true))
+        }
+        return cols
+    }
+
     /// Monthly budget as one column: month gauge over "USED x / limit". No LEFT cell: the limit
     /// makes what is left readable. The reset cell (`reset`) appears only when the period is not
     /// a calendar month, since then the month label can't say when it rolls over.
@@ -539,6 +585,8 @@ final class StatusBarView: NSView {
         let text: String
         /// nil → neutral.
         let band: Band?
+        /// false → label + text only, the text starting where the bar would.
+        var showsBar = true
     }
 
     private func remainingRow(label: String, bucket: Bucket?, now: Date) -> RemainingRow {
@@ -551,11 +599,17 @@ final class StatusBarView: NSView {
                             band: band(forPercent: b.percent))
     }
 
+    /// Only surface the model-scoped week when it's what will actually stop you first
+    /// (`bindingWeekly`); otherwise the all-models week is the one that matters. Either way
+    /// the label names which bucket is on screen — a scoped bucket shown as a bare "Wk"
+    /// would overstate how much of the week is left.
+    private func weeklyRemainingRow(_ snap: UsageSnapshot?, now: Date) -> RemainingRow {
+        guard let bucket = snap?.bindingWeekly else { return remainingRow(label: "Wk", bucket: nil, now: now) }
+        let label = bucket.label == "WEEK" ? "Wk" : "Wk(\(menuBarShortLabel(bucket.label)))"
+        return remainingRow(label: label, bucket: bucket, now: now)
+    }
+
     private func claudeRemainingRows(now: Date) -> [RemainingRow] {
-        guard !isDegraded, let snap = snapshot else {
-            return [remainingRow(label: "5h", bucket: nil, now: now),
-                    remainingRow(label: "Wk", bucket: nil, now: now)]
-        }
         if let spend = spendOnly {
             let left = 100 - spend.percent
             let month = budgetMonthLabel(resetsAt: spend.nextReset(after: now), calendar: spend.periodCalendar).capitalized
@@ -563,23 +617,18 @@ final class StatusBarView: NSView {
                                  text: "\(left)% left",
                                  band: band(forPercent: spend.percent))]
         }
-        var rows = [remainingRow(label: "5h", bucket: snap.session, now: now)]
-        // Only surface the model-scoped week when it's what will actually stop
-        // you first; otherwise the all-models week is the one that matters.
-        // Either way the label names which bucket is on screen — a scoped bucket
-        // shown as a bare "Wk" would overstate how much of the week is left.
-        func scopedLabel(_ b: Bucket) -> String { "Wk(\(menuBarShortLabel(b.label)))" }
-        switch (snap.weeklyAll, snap.weeklyScoped) {
-        case let (all?, scoped?) where scoped.percent > all.percent:
-            rows.append(remainingRow(label: scopedLabel(scoped), bucket: scoped, now: now))
-        case let (all?, _):
-            rows.append(remainingRow(label: "Wk", bucket: all, now: now))
-        case let (nil, scoped?):
-            rows.append(remainingRow(label: scopedLabel(scoped), bucket: scoped, now: now))
-        case (nil, nil):
-            rows.append(remainingRow(label: "Wk", bucket: nil, now: now))
+        let snap = liveSnapshot
+        let weekly = weeklyRemainingRow(snap, now: now)
+        if claudeWeeklyOnly {
+            let pace = menuBarWeeklyPace(snap?.bindingWeekly, now: now)
+            let paceBand: Band? = switch pace.severity {
+            case .normal:   nil
+            case .warning:  .warn
+            case .critical: .critical
+            }
+            return [weekly, RemainingRow(label: "Pace", remaining: nil, text: pace.text, band: paceBand, showsBar: false)]
         }
-        return rows
+        return [remainingRow(label: "5h", bucket: snap?.session, now: now), weekly]
     }
 
     private func codexRemainingRows(now: Date) -> [RemainingRow] {
@@ -618,11 +667,15 @@ final class StatusBarView: NSView {
         max(measured(Self.claudeIcon, font: Self.iconFont), Self.blossomSize)
     }
 
+    /// Width right of the label column: bar + gap + text, or the text alone for a bar-less row.
+    private func remainingContentW(_ row: RemainingRow) -> CGFloat {
+        measured(row.text, font: Self.percentFont) + (row.showsBar ? Self.segTrackW + Self.barTextGap : 0)
+    }
+
     private func remainingBlockWidth(_ rows: [RemainingRow]) -> CGFloat {
         let labelW = rows.map { measured($0.label, font: Self.remLabelFont) }.max() ?? 0
-        let textW  = rows.map { measured($0.text, font: Self.percentFont) }.max() ?? 0
         return iconColumnW() + Self.iconRowGap + labelW + Self.labelBarGap
-            + Self.segTrackW + Self.barTextGap + textW
+            + (rows.map(remainingContentW).max() ?? 0)
     }
 
     private func remainingPreferredWidth() -> CGFloat {
@@ -661,10 +714,8 @@ final class StatusBarView: NSView {
         let iconW = iconColumnW()
         icon(NSPoint(x: x + iconW / 2, y: midY))
         let labelW = rows.map { measured($0.label, font: Self.remLabelFont) }.max() ?? 0
-        let textW  = rows.map { measured($0.text, font: Self.percentFont) }.max() ?? 0
         let labelX = x + iconW + Self.iconRowGap
         let barX   = labelX + labelW + Self.labelBarGap
-        let textX  = barX + Self.segTrackW + Self.barTextGap
 
         let centers: [CGFloat] = rows.count == 1
             ? [midY]
@@ -677,16 +728,17 @@ final class StatusBarView: NSView {
             lStr.draw(at: NSPoint(x: labelX, y: cy - lSize.height / 2), withAttributes: lAttrs)
 
             let color = remainingColor(row.band)
-            drawSegmentedBar(remaining: row.remaining, color: color, x: barX, centerY: cy)
+            if row.showsBar { drawSegmentedBar(remaining: row.remaining, color: color, x: barX, centerY: cy) }
 
             // Attention colours carry into the text; neutral rows stay plain.
             let tint: NSColor = (row.band == .warn || row.band == .critical) ? color : .labelColor
             let tAttrs: [NSAttributedString.Key: Any] = [.font: Self.percentFont, .foregroundColor: tint]
             let tStr = row.text as NSString
             let tSize = tStr.size(withAttributes: tAttrs)
+            let textX = row.showsBar ? barX + Self.segTrackW + Self.barTextGap : barX
             tStr.draw(at: NSPoint(x: textX, y: cy - tSize.height / 2), withAttributes: tAttrs)
         }
-        return textX + textW
+        return barX + (rows.map(remainingContentW).max() ?? 0)
     }
 
     /// Five segments that drain from the right as capacity is used up; the fill
@@ -725,8 +777,9 @@ final class StatusBarView: NSView {
         /// Long window, drawn as the solid fill: weekly, or monthly on Codex
         /// plans that report no rate-limit windows.
         let week: Int?
-        /// Five-hour window, drawn as the dashed overlay.
-        let hour: Int?
+        /// Dashed overlay: five-hour usage, or the even-burn point on a plan with no
+        /// five-hour limit.
+        let dashed: Int?
         let valueText: String
         let resetsAt: Date?
         /// false for monthly-budget rows that reset at a UTC month boundary: the month label
@@ -742,7 +795,7 @@ final class StatusBarView: NSView {
             let secondary = limits?.secondaryUsedPercent
             if primary != nil || secondary != nil {
                 rows.append(CenterDashRow(
-                    name: "GPT", week: secondary, hour: primary,
+                    name: "GPT", week: secondary, dashed: primary,
                     valueText: "W\(secondary.map(String.init) ?? "–") · H\(primary.map(String.init) ?? "–")",
                     resetsAt: limits?.primaryResetsAt))
             } else if let plan = codexPlan {
@@ -751,31 +804,45 @@ final class StatusBarView: NSView {
                 // equivalent exists for the 7-day dollar estimate.
                 let used = formatTokens(Int(plan.usedCredits.rounded()))
                 rows.append(CenterDashRow(
-                    name: "GPT", week: plan.usedPercent, hour: nil,
+                    name: "GPT", week: plan.usedPercent, dashed: nil,
                     valueText: "\(budgetMonthLabel(resetsAt: plan.resetsAt)) \(plan.usedPercent)% · \(used) cr",
                     resetsAt: plan.resetsAt, resetApplies: !isMonthBoundaryReset(plan.resetsAt)))
             } else if let summary = codexSummary {
                 let month = budgetFillPercent(monthCost: summary.monthToDateCost, budget: codexBudget)
                 rows.append(CenterDashRow(
-                    name: "GPT", week: month, hour: nil,
+                    name: "GPT", week: month, dashed: nil,
                     valueText: "MO\(month) · 7D\(formatCost(summary.last7DaysCost))",
                     resetsAt: startOfNextMonth(after: renderDate)))
             } else {
-                rows.append(CenterDashRow(name: "GPT", week: nil, hour: nil,
+                rows.append(CenterDashRow(name: "GPT", week: nil, dashed: nil,
                                           valueText: "MO– · 7D–", resetsAt: nil))
             }
         }
         if showsClaudeColumn, let spend = spendOnly {
             // Solid track = monthly budget; no five-hour dash.
-            rows.append(CenterDashRow(name: "CLD", week: spend.percent, hour: nil,
+            rows.append(CenterDashRow(name: "CLD", week: spend.percent, dashed: nil,
                                       valueText: "\(budgetMonthLabel(resetsAt: spend.nextReset(after: renderDate), calendar: spend.periodCalendar)) \(spend.percent)% · \(wholeAmount(spend, spend.usedMinor))",
                                       resetsAt: nil, resetApplies: false))
+        } else if showsClaudeColumn, claudeWeeklyOnly {
+            // No five-hour limit: the dashes mark where an even burn through the week would be,
+            // so dashes past the fill are reserve and fill past the dashes is ahead of pace.
+            let snap = liveSnapshot
+            let week = snap?.weeklyAll
+            let evenBurn = usagePace(usedPercent: Double(week?.percent ?? 0), resetsAt: week?.resetsAt,
+                                     windowLength: UsageWindow.week, now: renderDate)
+                .map { Int($0.expectedPercent.rounded()) }
+            var value = "W\(week.map { String($0.percent) } ?? "–")"
+            if let scoped = snap?.weeklyScoped {
+                value += " · \(menuBarShortLabel(scoped.label))\(scoped.percent)"
+            }
+            rows.append(CenterDashRow(name: "CLD", week: week?.percent, dashed: evenBurn,
+                                      valueText: value, resetsAt: week?.resetsAt))
         } else if showsClaudeColumn {
             let hour = isDegraded ? nil : snapshot?.session?.percent
             let week = isDegraded ? nil : snapshot?.weeklyAll?.percent
             rows.append(CenterDashRow(name: "CLD",
                                       week: week,
-                                      hour: hour,
+                                      dashed: hour,
                                       valueText: "W\(week.map(String.init) ?? "–") · H\(hour.map(String.init) ?? "–")",
                                       resetsAt: isDegraded ? nil : snapshot?.session?.resetsAt))
         }
@@ -815,7 +882,7 @@ final class StatusBarView: NSView {
             let name = row.name as NSString
             let nameSize = name.size(withAttributes: nameAttrs)
             name.draw(at: NSPoint(x: nameX, y: cy - nameSize.height / 2), withAttributes: nameAttrs)
-            drawCenterDashTrack(week: row.week, hour: row.hour, x: trackX, centerY: cy)
+            drawCenterDashTrack(week: row.week, dashed: row.dashed, x: trackX, centerY: cy)
             let valueAttrs: [NSAttributedString.Key: Any] = [
                 .font: Self.percentFont, .foregroundColor: NSColor.labelColor]
             let value = row.valueText as NSString
@@ -838,14 +905,14 @@ final class StatusBarView: NSView {
         }
     }
 
-    /// Solid fill = weekly (or monthly), dashed overlay = five-hour.
+    /// Solid fill = weekly (or monthly), dashed overlay = five-hour (or the even-burn point).
     ///
     /// WHY the dashes are cut out of the fill instead of stroked over it: the
-    /// weekly fill usually runs past the five-hour mark, and same-ink dashes on
-    /// top of it disappear. Punching them out (even-odd clip) keeps the 5h extent
+    /// weekly fill usually runs past the dashed mark, and same-ink dashes on
+    /// top of it disappear. Punching them out (even-odd clip) keeps the dashed extent
     /// readable wherever it sits, in both menu bar appearances, without adding a
     /// colour to a monochrome menu bar. Past the end of the fill they are ink.
-    private func drawCenterDashTrack(week: Int?, hour: Int?, x: CGFloat, centerY: CGFloat) {
+    private func drawCenterDashTrack(week: Int?, dashed: Int?, x: CGFloat, centerY: CGFloat) {
         let track = NSRect(x: x, y: centerY - Self.dashTrackH / 2,
                            width: Self.dashTrackW, height: Self.dashTrackH)
         let radius = Self.dashTrackH / 2
@@ -853,8 +920,8 @@ final class StatusBarView: NSView {
         NSBezierPath(roundedRect: track, xRadius: radius, yRadius: radius).fill()
 
         let dashes = NSBezierPath()
-        if let hour, hour > 0 {
-            let endX = x + Self.dashTrackW * CGFloat(hour) / 100
+        if let dashed, dashed > 0 {
+            let endX = x + Self.dashTrackW * CGFloat(dashed) / 100
             let r = Self.dashThickness / 2
             var dashX = x + 1
             while dashX < endX {

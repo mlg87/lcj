@@ -71,6 +71,34 @@ let usageBasedFixture = """
 }
 """
 
+/// Weekly-only plan (claude.ai `Ultra`, tier `default_claude_max_20x`), captured 2026-12-04:
+/// no `session` limit, `five_hour` null.
+let weeklyOnlyFixture = """
+{
+  "five_hour": null,
+  "seven_day": {"utilization": 32, "utilization_precise": 31.7, "resets_at": "2026-12-08T19:00:00.066063+00:00"},
+  "limits": [
+    {"kind": "weekly_all", "group": "weekly", "percent": 32, "severity": "normal",
+     "resets_at": "2026-12-08T19:00:00.066063+00:00", "scope": null, "is_active": true, "percent_precise": 31.7},
+    {"kind": "weekly_scoped", "group": "weekly", "percent": 1, "severity": "normal",
+     "resets_at": "2026-12-08T19:00:00.066256+00:00",
+     "scope": {"model": {"id": null, "display_name": "Fable"}, "surface": null}, "is_active": false, "percent_precise": 0.2}
+  ],
+  "spend": {"used": {"amount_minor": 0, "currency": "USD", "exponent": 2}, "limit": null, "percent": 0,
+            "severity": "normal", "enabled": false, "disabled_reason": null},
+  "seven_day_breakdown": {
+    "as_of": "2026-12-04T15:58:58.080036+00:00",
+    "window_started_at": "2026-12-01T19:00:00.066063+00:00",
+    "rows": [
+      {"key": "claude_code", "display_name": "Claude Code", "percent": 100, "percent_of_limit": 32},
+      {"key": "chat", "display_name": "Chats", "percent": 0, "percent_of_limit": 0},
+      {"key": "cowork", "display_name": "Cowork", "percent": 0, "percent_of_limit": 0},
+      {"key": "other", "display_name": "Other", "percent": 0, "percent_of_limit": 0}
+    ]
+  }
+}
+"""
+
 // MARK: - Tests: UsageSnapshot.parse
 
 func testFullLiveFixture() {
@@ -981,6 +1009,112 @@ func testUsageBasedSpendCard() {
     expectEqual(usd.formatted(1060, locale: en, wholeUnits: true), "$11", "spend format: whole units round")
 }
 
+// MARK: - Weekly-only plans (no 5-hour limit)
+
+func testWeeklyOnlyParse() {
+    guard let snap = UsageSnapshot.parse(Data(weeklyOnlyFixture.utf8)) else {
+        expect(false, "weekly-only: fixture should parse")
+        return
+    }
+    let reset = parseResetDate("2026-12-08T19:00:00+00:00")
+    expect(snap.session == nil, "weekly-only: no session bucket")
+    expectEqual(snap.weeklyAll?.percent, 32, "weekly-only: weekly_all percent")
+    expectEqual(snap.weeklyAll?.resetsAt, reset, "weekly-only: weekly_all reset")
+    expectEqual(snap.weeklyScoped, Bucket(percent: 1, resetsAt: reset, label: "FABLE"), "weekly-only: scoped week")
+    expect(snap.spend == nil, "weekly-only: disabled spend with no limit is ignored")
+    expect(snap.spendOnly == nil, "weekly-only: not a usage-based org")
+    expect(snap.isWeeklyOnly, "weekly-only: no session + weekly buckets reads as weekly-only")
+    expectEqual(snap.weekByProduct, [WeekShare(name: "Claude Code", percent: 100), WeekShare(name: "Chats", percent: 0),
+                                     WeekShare(name: "Cowork", percent: 0), WeekShare(name: "Other", percent: 0)],
+                "weekly-only: product breakdown in response order")
+
+    for (name, fixture) in [("full", fullLiveFixture), ("fallback", fallbackFixture), ("usage-based", usageBasedFixture)] {
+        expect(UsageSnapshot.parse(Data(fixture.utf8))?.isWeeklyOnly == false,
+               "weekly-only: \(name) fixture is not weekly-only")
+    }
+    expectEqual(UsageSnapshot.parse(Data(fullLiveFixture.utf8))?.weekByProduct, [],
+                "weekly-only: no breakdown in the response → empty")
+
+    let legacy = #"{"five_hour":null,"seven_day":{"utilization":32,"resets_at":"2026-12-08T19:00:00+00:00"}}"#
+    expect(UsageSnapshot.parse(Data(legacy.utf8))?.isWeeklyOnly == true,
+           "weekly-only: legacy shape with a null five_hour is weekly-only")
+
+    let malformed = """
+    {"limits":[{"kind":"weekly_all","percent":32,"resets_at":"2026-12-08T19:00:00+00:00","scope":null}],
+     "seven_day_breakdown":{"rows":[{"display_name":"Chats"},{"percent":5},{"display_name":"Other","percent":7}]}}
+    """
+    expectEqual(UsageSnapshot.parse(Data(malformed.utf8))?.weekByProduct, [WeekShare(name: "Other", percent: 7)],
+                "weekly-only: breakdown rows missing a name or percent are skipped")
+}
+
+func testBindingWeekly() {
+    func bucket(_ percent: Int, _ label: String) -> Bucket { Bucket(percent: percent, resetsAt: nil, label: label) }
+    let all = bucket(32, "WEEK")
+    expectEqual(UsageSnapshot(session: nil, weeklyScoped: bucket(1, "FABLE"), weeklyAll: all).bindingWeekly, all,
+                "binding week: the all-models week when it is further along")
+    expectEqual(UsageSnapshot(session: nil, weeklyScoped: bucket(60, "FABLE"), weeklyAll: all).bindingWeekly,
+                bucket(60, "FABLE"), "binding week: the scoped week when it is further along")
+    expectEqual(UsageSnapshot(session: nil, weeklyScoped: bucket(32, "FABLE"), weeklyAll: all).bindingWeekly, all,
+                "binding week: a tie keeps the all-models week")
+    expectEqual(UsageSnapshot(session: nil, weeklyScoped: bucket(5, "FABLE"), weeklyAll: nil).bindingWeekly,
+                bucket(5, "FABLE"), "binding week: scoped only")
+    expect(UsageSnapshot(session: nil, weeklyScoped: nil, weeklyAll: nil).bindingWeekly == nil,
+           "binding week: no weekly bucket → nil")
+}
+
+func testMenuBarWeeklyPace() {
+    let (_, now) = codexTestCalendar()
+    let reset = now.addingTimeInterval(99 * 3600)   // 69h of 168h elapsed: 41.07% expected
+    func week(_ percent: Int, _ resetsAt: Date?) -> Bucket { Bucket(percent: percent, resetsAt: resetsAt, label: "WEEK") }
+    expectEqual(menuBarWeeklyPace(week(32, reset), now: now), UsageStatusText("9% reserve", .normal),
+                "menu bar pace: under the even line is reserve")
+    expectEqual(menuBarWeeklyPace(week(41, reset), now: now), UsageStatusText("on pace", .normal),
+                "menu bar pace: within tolerance")
+    expectEqual(menuBarWeeklyPace(week(55, reset), now: now), UsageStatusText("out in 2d8h", .warning),
+                "menu bar pace: over the line says when it runs out")
+    expectEqual(menuBarWeeklyPace(week(100, reset), now: now), UsageStatusText("limit hit", .critical),
+                "menu bar pace: a hit limit")
+    expectEqual(menuBarWeeklyPace(week(1, now.addingTimeInterval(167 * 3600)), now: now), UsageStatusText("–", .normal),
+                "menu bar pace: silent in the first hour of the week")
+    expectEqual(menuBarWeeklyPace(week(32, nil), now: now), UsageStatusText("–", .normal),
+                "menu bar pace: unknown reset")
+    expectEqual(menuBarWeeklyPace(nil, now: now), UsageStatusText("–", .normal), "menu bar pace: no bucket")
+}
+
+func testWeeklyOnlyCard() {
+    let (cal, _) = codexTestCalendar()
+    let now = parseResetDate("2026-12-04T15:59:00+00:00")!
+    let en = Locale(identifier: "en_US")
+    guard let snap = UsageSnapshot.parse(Data(weeklyOnlyFixture.utf8)) else {
+        expect(false, "weekly-only card: fixture should parse")
+        return
+    }
+    func card(_ s: UsageSnapshot) -> UsageCard {
+        claudeUsageCard(snapshot: s, failureReason: nil, updatedAt: now, now: now, calendar: cal, locale: en)
+    }
+    func breakdowns(_ c: UsageCard) -> [UsageBreakdown] {
+        c.blocks.compactMap { if case .breakdown(let b) = $0 { return b } else { return nil } }
+    }
+    let weekly = card(snap)
+    let m = meters(weekly)
+    expectEqual(m.map(\.title), ["Weekly", "Weekly"], "weekly-only card: no Session meter")
+    expectEqual(m.map { $0.subtitle ?? "" }, ["all models", "Fable only"], "weekly-only card: weekly subtitles")
+    expectEqual(m.first?.valueText, "32% used", "weekly-only card: all-models value")
+    // 68.98h of 168h elapsed: 41.06% expected against 32% used.
+    expectEqual(m.first?.status, UsageStatusText("9% in reserve", .normal), "weekly-only card: weekly pace verdict")
+    expectEqual(breakdowns(weekly), [UsageBreakdown(title: "This week by product", subtitle: "share of usage",
+                                                    rows: [UsageBreakdownRow(name: "Claude Code", fraction: 1.0, value: "100%")])],
+                "weekly-only card: product breakdown without the 0% rows")
+
+    let idle = UsageSnapshot(session: snap.session, weeklyScoped: snap.weeklyScoped, weeklyAll: snap.weeklyAll,
+                             spend: snap.spend, weekByProduct: snap.weekByProduct.map { WeekShare(name: $0.name, percent: 0) })
+    expect(breakdowns(card(idle)).isEmpty, "weekly-only card: nothing used this week → no breakdown")
+
+    let session = card(UsageSnapshot.parse(Data(fullLiveFixture.utf8))!)
+    expectEqual(meters(session).first?.title, "Session", "weekly-only card: a session-limited plan keeps Session")
+    expect(breakdowns(session).isEmpty, "weekly-only card: no breakdown in the response → no block")
+}
+
 // MARK: - Working days
 
 func testWorkingDays() {
@@ -1219,6 +1353,10 @@ testUsageBasedSpendCard()
 testWorkingDays()
 testWorkingDaysCards()
 testCodexUsageCard()
+testWeeklyOnlyParse()
+testBindingWeekly()
+testMenuBarWeeklyPace()
+testWeeklyOnlyCard()
 
 if failures == 0 {
     print("OK — all tests passed")

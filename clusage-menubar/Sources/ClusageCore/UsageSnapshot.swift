@@ -86,6 +86,19 @@ public struct Spend: Equatable, Sendable {
     }
 }
 
+/// One product's share of the current week's usage, from `seven_day_breakdown.rows[]`.
+public struct WeekShare: Equatable, Sendable {
+    /// `display_name` as claude.ai shows it ("Claude Code").
+    public let name: String
+    /// 0–100 share of this week's usage (`percent`), not of the limit.
+    public let percent: Int
+
+    public init(name: String, percent: Int) {
+        self.name = name
+        self.percent = percent
+    }
+}
+
 private let currencyFormatters = FormatterCache<NumberFormatter>()
 
 /// Usage buckets parsed from GET /api/organizations/{orgId}/usage.
@@ -98,6 +111,8 @@ public struct UsageSnapshot: Equatable, Sendable {
     public let weeklyAll: Bucket?
     /// Monthly budget for usage-based orgs; nil when the org has no enabled spend limit.
     public let spend: Spend?
+    /// claude.ai's "This week's usage by product", in response order; empty when not reported.
+    public let weekByProduct: [WeekShare]
 
     /// The budget to show INSTEAD of plan limits: non-nil only for a usage-based org with no
     /// plan bucket at all. Subscription (Pro/Max) orgs always have a session or weekly bucket,
@@ -108,11 +123,30 @@ public struct UsageSnapshot: Equatable, Sendable {
         return spend
     }
 
-    public init(session: Bucket?, weeklyScoped: Bucket?, weeklyAll: Bucket?, spend: Spend? = nil) {
+    /// A plan with weekly limits and no 5-hour session limit (the $200/mo plan, 2026-12).
+    /// WHY read from the response every time: plans with a 5-hour limit list `session` in
+    /// `limits[]` even while no session is active, so its absence identifies the plan shape
+    /// and a plan change is picked up on the next refresh without any stored state.
+    public var isWeeklyOnly: Bool { session == nil && (weeklyAll != nil || weeklyScoped != nil) }
+
+    /// The weekly limit that stops the user first: the model-scoped one only when it is
+    /// further along than the all-models one.
+    public var bindingWeekly: Bucket? {
+        switch (weeklyAll, weeklyScoped) {
+        case let (all?, scoped?): return scoped.percent > all.percent ? scoped : all
+        case let (all?, nil):     return all
+        case let (nil, scoped?):  return scoped
+        case (nil, nil):          return nil
+        }
+    }
+
+    public init(session: Bucket?, weeklyScoped: Bucket?, weeklyAll: Bucket?, spend: Spend? = nil,
+                weekByProduct: [WeekShare] = []) {
         self.session = session
         self.weeklyScoped = weeklyScoped
         self.weeklyAll = weeklyAll
         self.spend = spend
+        self.weekByProduct = weekByProduct
     }
 
     /// Parse the raw response body. Returns nil on bad_shape.
@@ -130,6 +164,7 @@ public struct UsageSnapshot: Equatable, Sendable {
             return nil
         }
         let spend = parseSpend(doc["spend"])
+        let weekByProduct = parseWeekByProduct(doc["seven_day_breakdown"])
 
         // -- Primary: limits[] --
         if let limits = doc["limits"] as? [[String: Any]], !limits.isEmpty {
@@ -169,7 +204,8 @@ public struct UsageSnapshot: Equatable, Sendable {
 
             // bad_shape: a non-empty limits[] means a plan org, so spend can't stand in.
             if session == nil && weeklyAll == nil { return nil }
-            return UsageSnapshot(session: session, weeklyScoped: weeklyScoped, weeklyAll: weeklyAll, spend: spend)
+            return UsageSnapshot(session: session, weeklyScoped: weeklyScoped, weeklyAll: weeklyAll, spend: spend,
+                                 weekByProduct: weekByProduct)
         }
 
         // -- Fallback: five_hour / seven_day top-level objects --
@@ -196,7 +232,19 @@ public struct UsageSnapshot: Equatable, Sendable {
             guard let spend, !present("five_hour"), !present("seven_day") else { return nil }
             return UsageSnapshot(session: nil, weeklyScoped: nil, weeklyAll: nil, spend: spend)
         }
-        return UsageSnapshot(session: session, weeklyScoped: nil, weeklyAll: weeklyAll, spend: spend)
+        return UsageSnapshot(session: session, weeklyScoped: nil, weeklyAll: weeklyAll, spend: spend,
+                             weekByProduct: weekByProduct)
+    }
+
+    /// `seven_day_breakdown.rows[]`; rows without a name or percent are skipped, not fatal:
+    /// the breakdown is supplementary and must never turn a usable response into bad_shape.
+    private static func parseWeekByProduct(_ raw: Any?) -> [WeekShare] {
+        guard let obj = raw as? [String: Any], let rows = obj["rows"] as? [[String: Any]] else { return [] }
+        return rows.compactMap { row in
+            guard let name = row["display_name"] as? String, !name.isEmpty,
+                  let percent = row["percent"] as? NSNumber else { return nil }
+            return WeekShare(name: name, percent: clampPercent(Int(percent.doubleValue.rounded())))
+        }
     }
 
     /// `spend` is usable only when enabled and carrying both amounts with a positive limit.
