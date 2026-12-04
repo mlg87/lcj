@@ -151,7 +151,9 @@ public func costOfClaudeTurn(_ t: ClaudeTurn, priceBook: PriceBook?) -> Double? 
 /// A message that appears in more than one file (a resumed session can replay
 /// history into a new file) is counted once: files are visited in path order and
 /// the first copy wins. A turn whose model has no price adds tokens but no cost
-/// and marks its windows as lower bounds; it is never priced at a guessed rate.
+/// and marks its windows as lower bounds. There is no built-in table and no default
+/// rate: a model is matched by exact name or exact name plus a date suffix,
+/// otherwise it has no price.
 public func aggregateClaudeUsage(
     turnsBySession: [String: [ClaudeTurn]],
     priceBook: PriceBook? = nil,

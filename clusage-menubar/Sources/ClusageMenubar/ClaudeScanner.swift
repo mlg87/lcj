@@ -20,8 +20,10 @@ import Foundation
 
 enum ClaudeScanState {
     case ok(ClaudeSummary, updatedAt: Date)
-    /// reasons: "no_projects_dir" / "scan_failed"
-    case degraded(reason: String, updatedAt: Date)
+    /// reasons: "no_projects_dir" / "scan_failed" / "partial_read". `summary` is
+    /// set only for "partial_read": the totals from the files that could be read,
+    /// so the card keeps showing data (possibly low) next to the warning.
+    case degraded(reason: String, updatedAt: Date, summary: ClaudeSummary? = nil)
 }
 
 final class ClaudeScanner: @unchecked Sendable {
@@ -127,19 +129,36 @@ final class ClaudeScanner: @unchecked Sendable {
         let cutoff = now.addingTimeInterval(-Self.windowDays * 24 * 3600)
         var turnsByFile: [String: [ClaudeTurn]] = [:]
         var seenPaths = Set<String>()
+        // Files (or folders) that could not be read. Totals from the rest are
+        // still shown, but the result is flagged because they may be low.
+        var unreadable = 0
 
         for case let url as URL in enumerator {
-            guard url.pathExtension == "jsonl",
-                  let values = try? url.resourceValues(forKeys: Set(keys)),
-                  values.isRegularFile == true,
+            guard url.pathExtension == "jsonl" else { continue }
+            guard let values = try? url.resourceValues(forKeys: Set(keys)) else {
+                // Cannot tell whether it is in the window: keep its cache entry
+                // and last-good turns, and report it.
+                unreadable += 1
+                seenPaths.insert(url.path)
+                if let kept = cachedEntry(for: url), !kept.turns.isEmpty { turnsByFile[url.path] = kept.turns }
+                continue
+            }
+            guard values.isRegularFile == true,
                   let mtime = values.contentModificationDate,
                   mtime >= cutoff
             else { continue }
             seenPaths.insert(url.path)
-            let turns = cachedTurns(for: url, mtime: mtime, size: values.fileSize ?? 0, cutoff: cutoff)
+            let turns: [ClaudeTurn]
+            if let t = cachedTurns(for: url, mtime: mtime, size: values.fileSize ?? 0, cutoff: cutoff) {
+                turns = t
+            } else {
+                unreadable += 1
+                turns = cachedEntry(for: url)?.turns ?? []
+            }
             if !turns.isEmpty { turnsByFile[url.path] = turns }
         }
         if failedToRead && seenPaths.isEmpty { return .degraded(reason: "scan_failed", updatedAt: now) }
+        if failedToRead { unreadable += 1 }
 
         // Drop entries for files that aged out or were deleted.
         lock.lock()
@@ -149,16 +168,24 @@ final class ClaudeScanner: @unchecked Sendable {
         lock.unlock()
         persistCache()
 
-        return .ok(aggregateClaudeUsage(turnsBySession: turnsByFile, priceBook: priceBook, now: now), updatedAt: now)
+        let summary = aggregateClaudeUsage(turnsBySession: turnsByFile, priceBook: priceBook, now: now)
+        if unreadable > 0 { return .degraded(reason: "partial_read", updatedAt: now, summary: summary) }
+        return .ok(summary, updatedAt: now)
     }
 
-    private func cachedTurns(for url: URL, mtime: Date, size: Int, cutoff: Date) -> [ClaudeTurn] {
+    private func cachedEntry(for url: URL) -> CacheEntry? {
         lock.lock()
-        let hit = cache[url.path]
-        lock.unlock()
-        if let hit, hit.mtime == mtime, hit.size == size { return hit.turns }
+        defer { lock.unlock() }
+        return cache[url.path]
+    }
 
-        let turns = Self.parseFile(at: url, cutoff: cutoff)
+    /// nil when the file could not be read. A failed read is never cached: it
+    /// would otherwise stand in for "no usage" until the file changes, and would
+    /// replace the last good entry for the path.
+    private func cachedTurns(for url: URL, mtime: Date, size: Int, cutoff: Date) -> [ClaudeTurn]? {
+        if let hit = cachedEntry(for: url), hit.mtime == mtime, hit.size == size { return hit.turns }
+
+        guard let turns = Self.parseFile(at: url, cutoff: cutoff) else { return nil }
         lock.lock()
         cache[url.path] = CacheEntry(mtime: mtime, size: size, turns: turns)
         cacheDirty = true
@@ -171,13 +198,13 @@ final class ClaudeScanner: @unchecked Sendable {
     /// roughly 10x slower over hundreds of thousands of lines; see CodexScanner).
     private static let usageMarker = Array(#""input_tokens""#.utf8)
 
-    /// Turns from one file, deduplicated within the file and trimmed to the scan
+    /// nil when the file cannot be read. Turns from one file, deduplicated within the file and trimmed to the scan
     /// window. Decoding per line contains damage: a half-written multi-byte
     /// character at the tail of a file Claude Code is appending to skips only that
     /// line instead of discarding the file (and caching the empty result).
-    private static func parseFile(at url: URL, cutoff: Date) -> [ClaudeTurn] {
+    private static func parseFile(at url: URL, cutoff: Date) -> [ClaudeTurn]? {
         // .mappedIfSafe avoids copying hundreds of MB; logs only grow.
-        guard let data = try? Data(contentsOf: url, options: .mappedIfSafe) else { return [] }
+        guard let data = try? Data(contentsOf: url, options: .mappedIfSafe) else { return nil }
         var turns: [ClaudeTurn] = []
         for lineBytes in data.split(separator: UInt8(ascii: "\n"), omittingEmptySubsequences: true) {
             guard CodexScanner.byteSearch(lineBytes, usageMarker),

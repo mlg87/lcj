@@ -5,8 +5,9 @@
 /// model it did not list. The app now downloads
 /// model_prices_and_context_window.json (5 MB raw, ~280 KB gzipped), keeps only
 /// the standard-tier OpenAI/Anthropic chat models, and caches that. There is
-/// deliberately no bundled copy and no fallback rate: a model with no price has
-/// no cost, and the UI says so.
+/// deliberately no bundled copy, no built-in table and no default rate: a model
+/// is matched by exact name or exact name plus a date suffix, otherwise it has
+/// no price, no cost, and the UI says so.
 ///
 /// This file is pure Foundation (no I/O) so ClusageTests can exercise the
 /// filter and the cost math; the fetch and the cache file live in
@@ -71,6 +72,39 @@ public enum PricingStatus: Equatable, Sendable {
     case unavailable
 }
 
+/// Why a price download failed. The kind decides whether a repeat is worth
+/// waiting for (`isTransient`) and which advice applies.
+public struct PricingFailure: Equatable, Sendable {
+    public enum Kind: Equatable, Sendable {
+        case network
+        case http(Int)
+        /// The response was not usable: not HTTP, not a price file, no models.
+        case badData
+    }
+
+    public let kind: Kind
+    /// Short text for the issue detail, e.g. "HTTP 404" or the system's network error.
+    public let message: String
+
+    public init(kind: Kind, message: String) {
+        self.kind = kind
+        self.message = message
+    }
+
+    /// Network errors and 5xx clear up by themselves; a 4xx or a changed file
+    /// shape will not, so those raise an issue at once.
+    public var isTransient: Bool {
+        switch kind {
+        case .network: return true
+        case .http(let code): return code >= 500
+        case .badData: return false
+        }
+    }
+
+    /// Only a network error is fixed by checking the connection.
+    public var suggestsNetworkCheck: Bool { kind == .network }
+}
+
 /// Result of one `PricingStore.refreshIfNeeded` call; the issues framework
 /// reports from it.
 public enum PricingOutcome: Equatable, Sendable {
@@ -78,7 +112,22 @@ public enum PricingOutcome: Equatable, Sendable {
     case fresh
     /// The cache is current: either a 304 or still inside the 24-hour window.
     case notModified
-    case failed(String)
+    /// Prices were downloaded (or revalidated) and are in use, but the cache
+    /// file could not be written; the associated text is the underlying error.
+    case cacheWriteFailed(String)
+    case failed(PricingFailure)
+}
+
+/// Minimum gap between download attempts after a failure, so a persistent
+/// failure does not re-download ~5 MB on every refresh tick.
+public let pricingRetryInterval: TimeInterval = 3600
+
+/// Whether a refresh tick may start a download: the book is missing or older
+/// than 24 hours, and the last failed attempt is at least an hour old.
+public func shouldAttemptPricingRefresh(book: PriceBook?, lastFailureAt: Date?, now: Date) -> Bool {
+    if let book, book.isFresh(now: now) { return false }
+    if let lastFailureAt, now.timeIntervalSince(lastFailureAt) < pricingRetryInterval { return false }
+    return true
 }
 
 public struct PriceBook: Codable, Equatable, Sendable {
@@ -106,17 +155,27 @@ public struct PriceBook: Codable, Equatable, Sendable {
         PriceBook(fetchedAt: now, etag: etag, models: models)
     }
 
-    /// Exact key, then the LONGEST key that prefixes `model` (dated variants such
-    /// as "gpt-5.6-luna-2026-08-01"). Longest, not first: "gpt-5.4-mini-…"
-    /// prefixes both "gpt-5.4-mini" and "gpt-5.4", and Dictionary order is
-    /// randomized per process, so a first-match scan priced the same model at
-    /// two different rates depending on the launch. nil when nothing matches:
-    /// the caller shows no cost rather than a guess.
+    /// Exact key, then the LONGEST key that prefixes `model` where the remainder
+    /// is a date suffix (`-YYYY-MM-DD` or `-YYYYMMDD`, e.g. "gpt-5.6-luna-2026-08-01").
+    /// Longest, not first: "gpt-5.4-mini-2026-03-17" prefixes both "gpt-5.4-mini"
+    /// and "gpt-5.4", and Dictionary order is randomized per process, so a
+    /// first-match scan priced the same model at two different rates depending on
+    /// the launch. WHY the date boundary: a bare prefix priced an unlisted
+    /// "gpt-5.9-foo" or "claude-opus-4-5" at the rate of "gpt-5" or
+    /// "claude-opus-4", a different model. nil when nothing matches: the caller
+    /// shows no cost rather than a wrong one.
     public func price(forModel model: String?) -> ModelPrice? {
         guard let model, !model.isEmpty else { return nil }
         if let exact = models[model] { return exact }
-        return models.filter { model.hasPrefix($0.key) }
-            .max { $0.key.count < $1.key.count }?.value
+        return models.filter { key, _ in
+            model.hasPrefix(key) && Self.isDateSuffix(model.dropFirst(key.count))
+        }.max { $0.key.count < $1.key.count }?.value
+    }
+
+    /// "-YYYY-MM-DD" or "-YYYYMMDD" (ASCII digits only).
+    private static func isDateSuffix(_ rest: Substring) -> Bool {
+        let shape = String(rest.map { $0.isASCII && $0.isNumber ? "d" : $0 })
+        return shape == "-dddd-dd-dd" || shape == "-dddddddd"
     }
 }
 
@@ -169,7 +228,9 @@ extension PriceBook {
     }
 
     private static func rate(_ value: Any?) -> Double? {
-        guard let n = value as? NSNumber else { return nil }
+        // A JSON `true` also bridges to NSNumber (as 1); reject it so a boolean
+        // is never read as a rate of 1 dollar per token.
+        guard let n = value as? NSNumber, CFGetTypeID(n) != CFBooleanGetTypeID() else { return nil }
         let d = n.doubleValue
         return d.isFinite && d >= 0 ? d : nil
     }

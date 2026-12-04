@@ -8,8 +8,9 @@
 /// Five refresh lanes share one cadence: the claude.ai limit fetch (UsageFetcher),
 /// the Claude Code log scan (ClaudeScanner), the Codex local session-log scan
 /// (CodexScanner), the ChatGPT monthly spend-control fetch (CodexPlanFetcher), and
-/// the LiteLLM price book (PricingStore, at most one request per 24 hours, and only
-/// while a provider's cost extras are showing). The Codex lanes are no-ops on Macs
+/// the LiteLLM price book (PricingStore: at most one successful download per 24
+/// hours, a failed download is retried at most hourly, and only while a provider's
+/// cost extras are showing). The Codex lanes are no-ops on Macs
 /// without a Codex install — the scanner degrades before touching the network,
 /// and the plan fetcher stops at the missing ~/.codex/auth.json.
 
@@ -54,6 +55,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     /// or the first fetch lands. There is no built-in fallback.
     private var priceBook: PriceBook?
     private var pricingInFlight = false
+    /// When the last download attempt failed; `shouldAttemptPricingRefresh` holds
+    /// further attempts for an hour so a persistent failure does not re-download
+    /// ~5 MB on every refresh tick.
+    private var lastPricingFailureAt: Date?
     /// What the last refresh attempt did, nil before the first finishes. Read by
     /// the issues framework.
     private(set) var lastPricingOutcome: PricingOutcome?
@@ -255,7 +260,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         switch state {
         case .ok:
             issueCenter.reportSuccess(.claudeScan)
-        case .degraded(let reason, let at):
+        case .degraded(let reason, let at, _):
             let text = claudeScanFailureText(reason)
             // A local filesystem problem that a retry will not fix by itself.
             issueCenter.reportFailure(.claudeScan, transient: false, severity: .warning,
@@ -267,8 +272,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     /// hours old. Everything blocking (file read, 5 MB download, JSON filter)
     /// runs off the main thread; only the results are applied here.
     private func refreshPricingIfNeeded() {
-        guard !pricingInFlight else { return }
-        if let priceBook, priceBook.isFresh(now: Date()) { return }
+        guard !pricingInFlight,
+              shouldAttemptPricingRefresh(book: priceBook, lastFailureAt: lastPricingFailureAt, now: Date())
+        else { return }
         pricingInFlight = true
         let store = pricingStore
         Task.detached(priority: .utility) { [weak self] in
@@ -276,13 +282,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             // while the refresh is still on the wire.
             let cached = store.load()
             await MainActor.run { self?.adoptPriceBook(cached) }
-            let outcome = await store.refreshIfNeeded()
-            let latest = outcome == .fresh || outcome == .notModified ? store.load() : nil
+            let refresh = await store.refreshIfNeeded()
+            let outcome = refresh.outcome
             await MainActor.run {
                 guard let self else { return }
                 self.pricingInFlight = false
                 self.lastPricingOutcome = outcome
-                self.adoptPriceBook(latest)
+                if case .failed = outcome { self.lastPricingFailureAt = Date() }
+                else { self.lastPricingFailureAt = nil }
+                self.adoptPriceBook(refresh.book)
                 self.issueCenter.reportPricing(outcome, fetchedAt: self.priceBook?.fetchedAt, now: Date())
                 self.redraw()
             }
@@ -531,7 +539,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         menu.addItem(item)
     }
 
-    /// A provider card whose cost sections collapse on click. The rebuild closure
+    /// A provider card whose stats area collapses on click. The rebuild closure
     /// reads the persisted collapse state itself (claudeCard / codexCard), so a
     /// toggle is: save, rebuild, resize.
     private func addCollapsibleCard(provider: Provider, to menu: NSMenu, build: @escaping (Date) -> UsageCard) {
@@ -559,6 +567,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         var scanFailed = false
         switch latestClaudeScanState {
         case .ok(let s, _)?:  summary = s
+        case .degraded(_, _, let partial?)?: summary = partial   // issue shows the warning
         case .degraded?:      scanFailed = true
         case nil:             break
         }

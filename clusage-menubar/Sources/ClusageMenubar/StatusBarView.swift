@@ -689,13 +689,9 @@ final class StatusBarView: NSView {
             return [RemainingRow(label: "Mo", remaining: nil, text: "– · ↻–", band: nil)]
         }
         let mtd = s.monthToDateCost
-        let left = 100 - budgetFillPercent(monthCost: mtd, budget: codexBudget)
         let reset = menuBarCountdown(to: startOfNextMonth(after: now), from: now)
-        // Past the budget, "0% left" hides how far past; say the overshoot instead.
-        let text = mtd > codexBudget
-            ? "\(formatCost(mtd - codexBudget)) over · ↻\(reset)"
-            : "\(left)% left · ↻\(reset)"
-        return [RemainingRow(label: "Budget", remaining: left, text: text,
+        let r = budgetRemaining(monthCost: mtd, budget: codexBudget, monthHasUnpriced: s.monthToDateHasUnpriced)
+        return [RemainingRow(label: "Budget", remaining: r.remaining, text: "\(r.text) · ↻\(reset)",
                              band: budgetBand(monthCost: mtd, budget: codexBudget))]
     }
 
@@ -855,10 +851,14 @@ final class StatusBarView: NSView {
                     valueText: "\(budgetMonthLabel(resetsAt: plan.resetsAt)) \(plan.usedPercent)% · \(used)",
                     resetsAt: plan.resetsAt, resetApplies: !isMonthBoundaryReset(plan.resetsAt)))
             } else if let summary = codexSummary, summary.pricesAvailable {
-                let month = budgetFillPercent(monthCost: summary.monthToDateCost, budget: codexBudget)
+                // Unknown month-to-date spend (unpriced models) shows no percent and no bar.
+                let month = budgetRemaining(monthCost: summary.monthToDateCost, budget: codexBudget,
+                                            monthHasUnpriced: summary.monthToDateHasUnpriced)
+                    .remaining.map { 100 - $0 }
+                let sevenDay = formatCost(summary.last7DaysCost, lowerBound: summary.last7DaysHasUnpriced)
                 rows.append(CenterDashRow(
                     name: "GPT", week: month, dashed: nil,
-                    valueText: "MO\(month) · 7D\(formatCost(summary.last7DaysCost))",
+                    valueText: "MO\(month.map(String.init) ?? "–") · 7D\(sevenDay)",
                     resetsAt: startOfNextMonth(after: renderDate)))
             } else {
                 rows.append(CenterDashRow(name: "GPT", week: nil, dashed: nil,
@@ -1093,7 +1093,8 @@ final class StatusBarView: NSView {
             monthReset = menuBarShortDate(plan.resetsAt)
         } else if let s = codexSummary, s.pricesAvailable {
             let mtd = s.monthToDateCost
-            month = codexShowsDollars ? formatCost(mtd) : formatTokens(s.monthToDateTotal)
+            month = codexShowsDollars
+                ? formatCost(mtd, lowerBound: s.monthToDateHasUnpriced) : formatTokens(s.monthToDateTotal)
             monthPercent = budgetFillPercent(monthCost: mtd, budget: codexBudget)
             monthColor = color(for: budgetBand(monthCost: mtd, budget: codexBudget))
             monthReset = nil
@@ -1112,8 +1113,10 @@ final class StatusBarView: NSView {
         // Without prices a dollar column would read $0.00; token counts stay true.
         let dollars = codexShowsDollars && s.pricesAvailable
         return CodexDisplay(
-            day:  dollars ? formatCost(s.todayCost)     : formatTokens(s.todayTotal),
-            week: dollars ? formatCost(s.last7DaysCost) : formatTokens(s.last7DaysTotal),
+            day:  dollars ? formatCost(s.todayCost, lowerBound: s.todayHasUnpriced)
+                          : formatTokens(s.todayTotal),
+            week: dollars ? formatCost(s.last7DaysCost, lowerBound: s.last7DaysHasUnpriced)
+                          : formatTokens(s.last7DaysTotal),
             month: month,
             monthPercent: monthPercent, monthColor: monthColor,
             monthReset: monthReset)

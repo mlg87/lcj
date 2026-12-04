@@ -1,9 +1,11 @@
 /// PricingStore.swift — fetches LiteLLM's price file and keeps the filtered copy on disk.
 ///
-/// The only network request the app makes besides claude.ai and chatgpt.com. It
-/// sends no user data (a plain GET with `If-None-Match`), is skipped while the
-/// cache is under 24 hours old, and runs off the main thread: the file is 5 MB
-/// of JSON that is filtered to ~100 KB before it is stored.
+/// The only network request the app makes besides claude.ai, chatgpt.com and the
+/// Sparkle update feed. It sends no user data (a plain GET with `If-None-Match`),
+/// is skipped while the cache is under 24 hours old (the caller also waits an
+/// hour after a failed attempt, see `shouldAttemptPricingRefresh`), and runs off
+/// the main thread: the file is 5 MB of JSON that is filtered to ~100 KB before
+/// it is stored.
 ///
 /// A failed or unparseable response never replaces a good cache, and a cache
 /// that cannot be decoded (corrupt, or written by an older schema) is treated as
@@ -42,11 +44,23 @@ final class PricingStore: Sendable {
         return book
     }
 
+    /// What a refresh did and the book to use afterwards: the book it wrote or
+    /// touched, else the cache it loaded (nil when there is none). Returning it
+    /// spares the caller a second disk read that could fail on its own.
+    struct Refresh {
+        let outcome: PricingOutcome
+        let book: PriceBook?
+    }
+
     /// Download new prices unless the cache is under 24 hours old.
     /// `.notModified` covers both "cache still current" and a 304 from the server.
-    func refreshIfNeeded(now: Date = Date()) async -> PricingOutcome {
+    func refreshIfNeeded(now: Date = Date()) async -> Refresh {
         let cached = load()
-        if let cached, cached.isFresh(now: now) { return .notModified }
+        if let cached, cached.isFresh(now: now) { return Refresh(outcome: .notModified, book: cached) }
+
+        func failed(_ kind: PricingFailure.Kind, _ message: String) -> Refresh {
+            Refresh(outcome: .failed(PricingFailure(kind: kind, message: message)), book: cached)
+        }
 
         var request = URLRequest(url: Self.sourceURL)
         request.cachePolicy = .reloadIgnoringLocalCacheData
@@ -66,37 +80,48 @@ final class PricingStore: Sendable {
         let http: HTTPURLResponse
         do {
             let (body, response) = try await session.data(for: request)
-            guard let h = response as? HTTPURLResponse else { return .failed("not an HTTP response") }
+            guard let h = response as? HTTPURLResponse else { return failed(.badData, "not an HTTP response") }
             data = body
             http = h
         } catch {
-            return .failed("network error: \(error.localizedDescription)")
+            return failed(.network, error.localizedDescription)
         }
 
         switch http.statusCode {
         case 304:
-            guard let cached else { return .failed("304 without a cached price book") }
-            return store(cached.touched(at: now)) ? .notModified : .failed("could not write the price cache")
+            guard let cached else { return failed(.badData, "304 without a cached price book") }
+            return saved(cached.touched(at: now), outcome: .notModified)
         case 200:
             // Fail closed: an empty or reshaped file keeps the existing cache.
             guard let book = PriceBook.filter(litellmJSON: data, fetchedAt: now,
                                               etag: http.value(forHTTPHeaderField: "ETag"))
-            else { return .failed("price file had no usable models") }
-            return store(book) ? .fresh : .failed("could not write the price cache")
+            else { return failed(.badData, "price file had no usable models") }
+            return saved(book, outcome: .fresh)
         default:
-            return .failed("HTTP \(http.statusCode)")
+            return failed(.http(http.statusCode), "HTTP \(http.statusCode)")
         }
     }
 
-    private func store(_ book: PriceBook) -> Bool {
-        guard let cacheURL, let data = try? JSONEncoder().encode(book) else { return false }
+    /// Write `book`. On a write failure the in-memory book is still returned so
+    /// the session uses the prices that were just downloaded.
+    private func saved(_ book: PriceBook, outcome: PricingOutcome) -> Refresh {
+        if let error = store(book) {
+            return Refresh(outcome: .cacheWriteFailed(error), book: book)
+        }
+        return Refresh(outcome: outcome, book: book)
+    }
+
+    /// nil on success, else the real error text.
+    private func store(_ book: PriceBook) -> String? {
+        guard let cacheURL else { return "no cache location" }
         do {
+            let data = try JSONEncoder().encode(book)
             try FileManager.default.createDirectory(at: cacheURL.deletingLastPathComponent(),
                                                     withIntermediateDirectories: true)
             try data.write(to: cacheURL, options: .atomic)
-            return true
+            return nil
         } catch {
-            return false
+            return error.localizedDescription
         }
     }
 }

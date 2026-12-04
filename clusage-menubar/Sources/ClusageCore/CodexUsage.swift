@@ -368,8 +368,9 @@ public func parseCodexTimestamp(_ iso: String?) -> Date? {
 /// rolling-30-day / month-to-date totals with API-equivalent dollar estimates.
 ///
 /// A turn whose model has no price in `priceBook` adds tokens but no cost, and
-/// marks every window containing it as a lower bound; it is never priced at a
-/// guessed rate.
+/// marks every window containing it as a lower bound. There is no built-in table
+/// and no default rate: a model is matched by exact name or exact name plus a
+/// date suffix, otherwise it has no price.
 ///
 /// - Parameter priceBook: nil while prices are still loading or unavailable.
 ///   Costs are then zero and `pricesAvailable` is false.

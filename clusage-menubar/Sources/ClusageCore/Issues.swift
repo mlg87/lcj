@@ -92,19 +92,32 @@ public func pricingStaleness(fetchedAt: Date, now: Date) -> IssueSeverity? {
 extension IssueCenter {
     /// Apply what a price refresh did. `fetchedAt` is the age of the book in use
     /// (nil when there is none). A failure with a recent book stays silent; with
-    /// an old book it warns; with no book at all it is an immediate error.
+    /// an old book it warns; with no book at all it is an error. Network errors
+    /// and 5xx responses must repeat before they raise (see `PricingFailure`);
+    /// anything else raises at once. A download that could not be saved warns
+    /// even though the prices are in use.
     public mutating func reportPricing(_ outcome: PricingOutcome, fetchedAt: Date?, now: Date) {
-        guard case .failed = outcome else { return reportSuccess(.pricing) }
-        guard let fetchedAt else {
-            return reportFailure(.pricing, transient: false, severity: .error, title: "Pricing unavailable",
-                                 detail: "Could not download model prices; costs show token counts only",
-                                 now: now)
+        switch outcome {
+        case .fresh, .notModified:
+            reportSuccess(.pricing)
+        case .cacheWriteFailed(let error):
+            reportFailure(.pricing, transient: false, severity: .warning,
+                          title: "Prices could not be saved",
+                          detail: "Using the downloaded prices until quit; \(error)", now: now)
+        case .failed(let failure):
+            let advice = failure.suggestsNetworkCheck ? "; check your network connection" : ""
+            guard let fetchedAt else {
+                return reportFailure(.pricing, transient: failure.isTransient, severity: .error,
+                                     title: "Pricing unavailable",
+                                     detail: "Could not download model prices (\(failure.message)); costs show token counts only\(advice)",
+                                     now: now)
+            }
+            guard pricingStaleness(fetchedAt: fetchedAt, now: now) != nil else { return reportSuccess(.pricing) }
+            let days = Int(now.timeIntervalSince(fetchedAt) / 86_400)
+            reportFailure(.pricing, transient: failure.isTransient, severity: .warning,
+                          title: "Prices last updated \(days) days ago",
+                          detail: "Cost estimates may be off (\(failure.message))\(advice)", now: now)
         }
-        guard pricingStaleness(fetchedAt: fetchedAt, now: now) != nil else { return reportSuccess(.pricing) }
-        let days = Int(now.timeIntervalSince(fetchedAt) / 86_400)
-        reportFailure(.pricing, transient: false, severity: .warning,
-                      title: "Prices last updated \(days) days ago",
-                      detail: "Cost estimates may be off; check your network connection", now: now)
     }
 }
 
@@ -141,8 +154,10 @@ public func codexScanFailureText(_ reason: String) -> (title: String, detail: St
 /// Claude log-scan reasons (ClaudeScanner's vocabulary).
 public func claudeScanFailureText(_ reason: String) -> (title: String, detail: String) {
     switch reason {
-    case "no_projects_dir": return ("Claude logs not found", "No projects folder under ~/.claude; run Claude Code once")
-    default:                return ("Claude log scan failed", "Check that ~/.claude/projects is readable")
+    case "no_projects_dir": return ("Claude logs not found", "No projects folder under the Claude home directory; run Claude Code once")
+    // The scan still shows what it could read, so this is about incomplete totals.
+    case "partial_read":    return ("Some Claude logs could not be read", "Cost estimates may be low; check that the projects folder in the Claude home directory is readable")
+    default:                return ("Claude log scan failed", "Check that the projects folder in the Claude home directory is readable")
     }
 }
 

@@ -83,7 +83,7 @@ One drawn card per visible provider, laid out the way dedicated usage trackers
   cost tiles (today / 7 days / 30 days / this month), a 30-day daily cost chart
   (today highlighted, hover a day for detail), and the top models over 7 days.
   Costs are API-equivalent estimates. See [Claude cost extras](#claude-cost-extras).
-  The "Stats" header above them has a chevron (▾ / ▸): click it to hide or show
+  The tiles sit under a "Costs" sub-title, below the "Stats" header, which has a chevron (▾ / ▸): click it to hide or show
   all three, and the notes under them, without closing the menu. The choice is
   remembered per provider across restarts. The meters and the Issues section
   never collapse.
@@ -106,7 +106,8 @@ problem is active:
 - **Issues section** — at the top of the dropdown, one line per problem with what
   to do about it and how long it has been going on. It cannot be collapsed or hidden.
 - **Warning** means degraded but still showing last-good data or estimates (a
-  failed Codex limit fetch falls back to your personal budget; prices more than 3
+  failed Codex limit fetch falls back to your personal budget when prices are
+  available; prices more than 3
   days old). **Error** means nothing usable to show (claude.ai rejected the
   cookie, Codex sign-in expired, no prices at all).
 - **Two failures in a row** — network errors, timeouts and server (5xx) errors
@@ -180,9 +181,12 @@ bill — credit-plan internal rates may differ.
 Prices are fetched at launch, filtered to OpenAI and Anthropic standard-tier chat
 models (about 100 KB), and cached in
 `~/Library/Application Support/Clusage/litellm-prices-v1.json`. The cache is used
-for 24 hours before the next request; a `304 Not Modified` just renews it, and a
-failed or unreadable download never replaces a good cache. There is no price table
-in the app and no guessed rate:
+for 24 hours before the next request (at most one successful download per 24
+hours; a failed download is retried at most hourly); a `304 Not Modified` just
+renews it, and a failed or unreadable download never replaces a good cache. There
+is no built-in price table and no default rate: a model is matched by exact name
+or exact name plus a date suffix (`-YYYY-MM-DD` or `-YYYYMMDD`), otherwise it has
+no price. Only models with mode `chat` or `responses` are kept:
 
 - A model with no price is shown with its tokens but no cost, is left out of
   dollar totals, and any total that leaves one out reads as a lower bound
@@ -378,10 +382,13 @@ endpoint** and may change or disappear without notice. Clusage degrades graceful
 (shows "–" bars) whenever it becomes unavailable. Usage-based orgs get a `spend`
 object (monthly budget) in place of the 5-hour/weekly buckets. Use is at your own discretion.
 
-**Hosts contacted.** `claude.ai` (usage), `chatgpt.com` (Codex monthly limit, only
-when Codex is installed) and `raw.githubusercontent.com` (one `GET` of LiteLLM's public
-price file at most once per 24 hours, only while Codex or Claude cost extras are shown; it
-carries no cookie, token or other user data). The Sparkle update feed is a separate, existing request. Everything else (session logs, costs) is computed locally.
+**Hosts contacted.**
+`claude.ai` (usage), `chatgpt.com` (Codex monthly limit, only when Codex is installed
+and visible) and `raw.githubusercontent.com` (one `GET` of LiteLLM's public price file,
+at most one successful download per 24 hours and a failed download retried at most
+hourly, only while Codex or Claude cost extras are shown; it carries no cookie, token
+or other user data). The Sparkle update feed is a separate, existing request.
+Everything else (session logs, costs) is computed locally.
 
 ---
 
@@ -398,7 +405,8 @@ so they will not match your bill or the spend meter.
 - **Where:** `$CLUSAGE_CLAUDE_HOME/projects`, else `$CLAUDE_CONFIG_DIR/projects`,
   else `~/.claude/projects`; every `.jsonl` below it, including subagent (sidechain)
   logs, which are billed.
-- **What is counted:** assistant messages that carry `message.usage` (input, output,
+- **What is counted:** any log line that carries `message.usage` and a timestamp, not
+  only assistant messages (input, output,
   cache-read and cache-creation tokens), timestamped by the line's `timestamp` and
   attributed by `message.model`. Claude Code writes one message on several lines, so
   lines are merged by message id + request id (the copy with the most output tokens

@@ -477,7 +477,9 @@ public func claudeUsageCard(snapshot: UsageSnapshot?, failureReason: String?, up
 /// `planFailureReason`) and the personal `budget` used when no limit exists.
 ///
 /// `planFailureReason` does not change the card: a failed limit fetch leaves the
-/// credits meter out and the budget meter in, and the cause is reported through
+/// credits meter out and the budget meter in (when prices are available; the
+/// budget is in dollars, so without a price book there is no meter), and the
+/// cause is reported through
 /// IssueCenter (see `codexLimitFailureText`). It stays in the signature so callers
 /// keep passing the whole lane state.
 ///

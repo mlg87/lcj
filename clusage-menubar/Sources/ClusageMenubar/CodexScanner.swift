@@ -204,7 +204,11 @@ final class CodexScanner: @unchecked Sendable {
             return hit.parsed
         }
 
-        let parsed = Self.parseFile(at: url)
+        // A failed read is not cached: it would stand in for "no usage" until the
+        // file changes. Keep the previous entry's data (if any) instead.
+        guard let parsed = Self.parseFile(at: url) else {
+            return hit?.parsed ?? ParsedFile(turns: [], limitStatus: nil, limitStatusAt: nil)
+        }
         lock.lock()
         cache[url.path] = CacheEntry(mtime: mtime, size: size, parsed: parsed)
         cacheDirty = true
@@ -234,12 +238,10 @@ final class CodexScanner: @unchecked Sendable {
     /// under the current (mtime, size) until the file changed again. Now only the
     /// offending line is skipped, which is what the "partially-written last line
     /// is expected and harmless" promise always meant.
-    private static func parseFile(at url: URL) -> ParsedFile {
+    private static func parseFile(at url: URL) -> ParsedFile? {
         // .mappedIfSafe avoids copying hundreds of MB. Safe here because session
         // files are append-only: they grow and are moved, never truncated.
-        guard let data = try? Data(contentsOf: url, options: .mappedIfSafe) else {
-            return ParsedFile(turns: [], limitStatus: nil, limitStatusAt: nil)
-        }
+        guard let data = try? Data(contentsOf: url, options: .mappedIfSafe) else { return nil }
         var turns: [CodexTurn] = []
         var currentModel: String?
         var limitStatus: CodexLimitStatus?

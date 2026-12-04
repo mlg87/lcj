@@ -69,3 +69,28 @@ public func formatCost(_ dollars: Double) -> String {
 public func formatCost(_ dollars: Double, lowerBound: Bool) -> String {
     lowerBound ? "≥" + formatCost(dollars) : formatCost(dollars)
 }
+
+// MARK: - Budget remaining (menu bar)
+
+/// What the Remaining layout shows for the local dollar budget.
+public struct BudgetRemaining: Equatable, Sendable {
+    /// 0-100 bar fill; nil when it cannot be known.
+    public let remaining: Int?
+    /// "42% left", "$3.10 over" or "–" (without the reset countdown).
+    public let text: String
+}
+
+/// Remaining budget from month-to-date spend. WHY nil when `monthHasUnpriced`:
+/// the spend omits models with no price, so "100% left" for a month of entirely
+/// unpriced usage would be false; the honest answer is "unknown". Past the budget
+/// the answer is known even if the spend is a lower bound, and the overshoot
+/// carries the "≥" prefix.
+public func budgetRemaining(monthCost: Double, budget: Double, monthHasUnpriced: Bool) -> BudgetRemaining {
+    if budget > 0, monthCost > budget {
+        return BudgetRemaining(remaining: 0,
+                               text: "\(formatCost(monthCost - budget, lowerBound: monthHasUnpriced)) over")
+    }
+    if monthHasUnpriced { return BudgetRemaining(remaining: nil, text: "–") }
+    let left = 100 - budgetFillPercent(monthCost: monthCost, budget: budget)
+    return BudgetRemaining(remaining: left, text: "\(left)% left")
+}
