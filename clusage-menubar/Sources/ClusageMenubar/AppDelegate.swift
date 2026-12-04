@@ -274,7 +274,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let showClaudeSection = visibility.claude || !showCodexSection
         let now = Date()
         // The working-days setting only means something when a monthly budget is on screen.
-        let showWorkingDays = (showClaudeSection && hasClaudeSpendBudget) || (showCodexSection && hasCodexCreditLimit)
+        let showWorkingDays = (showClaudeSection && hasClaudeSpendBudget) || (showCodexSection && hasCodexSpendLimit)
 
         if showClaudeSection {
             addView(MenuCardView(card: claudeCard(now: now)), to: menu)
@@ -571,7 +571,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     /// Codex reports a monthly limit (credits or dollars; ChatGPT spend control) that
     /// resets on a calendar month boundary: a billing-anniversary reset keeps the calendar pace,
     /// so offering the setting there would do nothing.
-    private var hasCodexCreditLimit: Bool {
+    private var hasCodexSpendLimit: Bool {
         if case .ok(let plan, _)? = latestPlanState { return isMonthBoundaryReset(plan.resetsAt) }
         return false
     }

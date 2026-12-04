@@ -252,12 +252,14 @@ in all three menu bar layouts. Orgs with 5-hour/weekly limits are unaffected.
   used and limit, in the budget's own currency).
 - **Codex** is shown in credits, when ChatGPT reports a monthly credit limit (the same
   limit as the **Monthly credits** meter above). Workspaces whose limit is set in dollars
-  (ChatGPT sends `"unit":"usd"`) show dollars instead, and the meter reads **Monthly spend**. A unit the app does not recognize shows plain numbers (`X / Y`) under **Monthly limit**; the gauge, pace and reset still work.
+  (ChatGPT sends `"unit":"usd"`) show dollars instead. A unit the app does not recognize
+  shows plain numbers under **Monthly limit**; the gauge, pace and reset still work.
 
-**Dropdown** — a **Monthly spend** meter (Codex: **Monthly credits**, or **Monthly spend**
-when the limit is in dollars) with used against the limit (`$9.42 of $1,000.00`), the amount
-remaining, the time until reset, and the same pace tick and verdict as every other meter
-(`83% in reserve`, `Runs out in 3d 4h`).
+**Dropdown** — a **Monthly spend** meter with used against the limit (`$9.42 of $1,000.00`),
+the amount remaining, the time until reset, and the same pace tick and verdict as every
+other meter (`83% in reserve`, `Runs out in 3d 4h`). A Codex limit in dollars gets the same
+meter. A Codex limit in credits gets a **Monthly credits** meter instead, with used against
+the limit beside the title (`4,279 / 4,300`) and the percent used (`100% used`).
 
 **Menu bar** — the month the budget covers is named (`DEC`), and the reset time is not
 shown because the budget resets at the end of the month; the dropdown has the exact time.
@@ -273,7 +275,7 @@ suffix) and Usage Grid `USED $1 / $1000`.
 
 With a Codex monthly limit, Usage Grid and Center Dash replace the estimated `1D`/`7D`
 cost and the `RST` date with the limit gauge: those estimates come from local logs and
-have no equivalent in the limit's unit. Codex without a credit limit keeps its previous
+have no equivalent in the limit's unit. Codex without a monthly limit keeps its previous
 layout, and the two providers can be in different modes at once.
 
 **When it resets.** Claude's usage response has no reset date for the spend budget. The

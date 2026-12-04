@@ -542,7 +542,7 @@ final class StatusBarView: NSView {
             return monthlyBudgetColumns(
                 month: budgetMonthLabel(resetsAt: plan.resetsAt),
                 percent: plan.usedPercent, color: c.monthColor,
-                used: "\(plan.formatAmount(plan.usedCredits, whole: true)) / \(plan.formatAmount(plan.limitCredits, whole: true))",
+                used: "\(plan.formatAmount(plan.usedAmount, whole: true)) / \(plan.formatAmount(plan.limitAmount, whole: true))",
                 reset: isMonthBoundaryReset(plan.resetsAt) ? nil : (c.monthReset ?? "–"))
         }
         return [
@@ -804,9 +804,9 @@ final class StatusBarView: NSView {
                 // The limit's own unit (credits, or dollars when it is in USD), not the
                 // API-equivalent estimate. The 7-day dollar estimate has no equivalent in that
                 // unit.
-                let used = plan.isUSD || plan.isUnrecognizedUnit
-                    ? plan.formatAmount(plan.usedCredits, whole: true)
-                    : "\(formatTokens(Int(plan.usedCredits.rounded()))) cr"
+                let used = plan.unit == .credits
+                    ? "\(formatTokens(Int(plan.usedAmount.rounded()))) cr"
+                    : plan.formatAmount(plan.usedAmount, whole: true)
                 rows.append(CenterDashRow(
                     name: "GPT", week: plan.usedPercent, dashed: nil,
                     valueText: "\(budgetMonthLabel(resetsAt: plan.resetsAt)) \(plan.usedPercent)% · \(used)",
