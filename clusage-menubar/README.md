@@ -79,9 +79,10 @@ One drawn card per visible provider, laid out the way dedicated usage trackers
   rate empties the limit before it resets. Pace stays hidden until 3% of the
   window has passed. Bars are blue until a limit needs attention: amber at
   70–89%, red at 90%+, always with an icon and words rather than colour alone.
-- **Codex extras** from local logs — cost tiles (today / 7 days / 30 days / this
-  month), a 30-day daily cost chart (today highlighted, hover a day for detail),
-  and the top models over 7 days. Costs are API-equivalent estimates.
+- **Cost extras** from local logs, on the Codex card and on the Claude card —
+  cost tiles (today / 7 days / 30 days / this month), a 30-day daily cost chart
+  (today highlighted, hover a day for detail), and the top models over 7 days.
+  Costs are API-equivalent estimates. See [Claude cost extras](#claude-cost-extras).
 - **Menu bar key** — with Center Dash active, a one-line legend for the solid
   (weekly) and dashed (5-hour) marks.
 - **Open Claude Usage / Open Codex Usage** open each provider's own usage page.
@@ -91,8 +92,8 @@ One drawn card per visible provider, laid out the way dedicated usage trackers
 
 ### Problems and warnings
 
-Every data source (the claude.ai usage fetch, the Codex limit fetch, the Codex
-log scan and the price download) reports its failures to one place. While any
+Every data source (the claude.ai usage fetch, the Codex limit fetch, the Codex and
+Claude log scans and the price download) reports its failures to one place. While any
 problem is active:
 
 - **Menu bar badge** — a small mark at the right edge of the item in all three
@@ -375,8 +376,40 @@ object (monthly budget) in place of the 5-hour/weekly buckets. Use is at your ow
 
 **Hosts contacted.** `claude.ai` (usage), `chatgpt.com` (Codex monthly limit, only
 when Codex is installed) and `raw.githubusercontent.com` (one `GET` of LiteLLM's public
-price file at most once per 24 hours, only when Codex is installed and shown; it
+price file at most once per 24 hours, only while Codex or Claude cost extras are shown; it
 carries no cookie, token or other user data). The Sparkle update feed is a separate, existing request. Everything else (session logs, costs) is computed locally.
+
+---
+
+## Claude cost extras
+
+When Claude Code has written logs on this Mac (a `projects` folder under the Claude
+home, see below) and **Claude** is shown in the menu bar, the Claude card gains the
+same cost tiles, 30-day daily chart and top-models list as the Codex card. They also
+appear on usage-based orgs, beneath the real monthly spend meter. They are estimates
+from this Mac's logs only (the card footnote says "Estimated from Claude Code logs on
+this Mac"): usage from the Claude apps, claude.ai or other computers is not counted,
+so they will not match your bill or the spend meter.
+
+- **Where:** `$CLUSAGE_CLAUDE_HOME/projects`, else `$CLAUDE_CONFIG_DIR/projects`,
+  else `~/.claude/projects`; every `.jsonl` below it, including subagent (sidechain)
+  logs, which are billed.
+- **What is counted:** assistant messages that carry `message.usage` (input, output,
+  cache-read and cache-creation tokens), timestamped by the line's `timestamp` and
+  attributed by `message.model`. Claude Code writes one message on several lines, so
+  lines are merged by message id + request id (the copy with the most output tokens
+  wins) before summing; a message repeated in two files is counted once.
+- **Pricing:** the same LiteLLM price book as Codex. Cache reads bill at the
+  cache-read rate and are added to the input when judging a model's long-context
+  tier; cache writes bill at the 5-minute rate (`ephemeral_5m_input_tokens`) or the
+  1-hour rate (`ephemeral_1h_input_tokens`), and a log that only gives the flat
+  `cache_creation_input_tokens` total is priced at the 5-minute rate. A model with
+  no price is handled exactly as for Codex (no cost, lower-bound totals, a note).
+- **Token counts** include cache reads and writes, so they are larger than the
+  "input + output" figure on claude.ai.
+- **Scanning:** a 32-day window, with a per-file `(mtime, size)` cache in
+  `~/Library/Application Support/Clusage/` so only changed files are re-read.
+  A failed scan raises a problem in the Issues section.
 
 ---
 
@@ -401,6 +434,8 @@ make dmg      # app + ./create_dmg.sh — DMG in clusage-menubar/
 | `SKIP_DMG_LAYOUT` | *(unset)* | Set to any value to skip the Finder AppleScript icon-layout step (used on headless CI). |
 | `CLUSAGE_COOKIE` | *(unset)* | Overrides the stored session cookie at runtime (tests/CI). |
 | `CLUSAGE_CODEX_HOME` | `~/.codex` | Codex home to scan (`sessions/`, `archived_sessions/`, `auth.json`); point at a fixture tree for tests. |
+| `CLUSAGE_CLAUDE_HOME` | *(unset)* | Claude home to scan (`projects/`); overrides `CLAUDE_CONFIG_DIR`. Point at a fixture tree for tests. |
+| `CLAUDE_CONFIG_DIR` | `~/.claude` | Claude Code's own config-directory override; its `projects/` folder is scanned for the Claude cost extras. Only the logs on this Mac are counted. |
 | `CLUSAGE_CHATGPT_TOKEN` | *(unset)* | Overrides the Bearer token read from `~/.codex/auth.json` for the monthly-limit fetch (tests/CI). |
 | `CLUSAGE_USAGE_FIXTURE` | *(unset)* | Path to a saved usage response body that is parsed instead of calling claude.ai, re-read on every refresh (draw a plan shape your account does not have). |
 

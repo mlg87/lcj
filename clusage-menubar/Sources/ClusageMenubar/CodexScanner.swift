@@ -275,7 +275,7 @@ final class CodexScanner: @unchecked Sendable {
     }
 
     /// Naive UTF-8 substring search over a Data slice.
-    private static func byteSearch(_ haystack: Data, _ needle: [UInt8]) -> Bool {
+    static func byteSearch(_ haystack: Data, _ needle: [UInt8]) -> Bool {
         let n = needle.count
         guard n > 0, haystack.count >= n else { return false }
         return haystack.withUnsafeBytes { raw -> Bool in

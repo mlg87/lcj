@@ -371,10 +371,19 @@ private func monthlyPace(usedPercent: Double, resetsAt: Date?, now: Date, period
 
 /// The Claude card. `failureReason` wins over `snapshot` (the fetcher never
 /// reports both); both nil means the first fetch hasn't landed yet.
+///
+/// The cost extras come from the local Claude Code logs, so they are independent of
+/// the usage fetch and also show for usage-based orgs, under the spend meter.
+/// `extrasEnabled` is false on a Mac with no Claude projects folder (no extras, no
+/// "waiting" note); `scanFailed` / `summary` / `pricing` mean what they do on the
+/// Codex card.
 public func claudeUsageCard(snapshot: UsageSnapshot?, failureReason: String?, updatedAt: Date?,
                             now: Date, calendar: Calendar = .current,
                             locale: Locale = .autoupdatingCurrent,
-                            workingDays: WorkingDaysSettings = .disabled) -> UsageCard {
+                            workingDays: WorkingDaysSettings = .disabled,
+                            extrasEnabled: Bool = false, summary: ClaudeSummary? = nil,
+                            scanFailed: Bool = false,
+                            pricing: PricingStatus = .ready) -> UsageCard {
     var blocks: [UsageCardBlock] = []
     if failureReason != nil {
         // The cause and next step live in the Issues section (reported by the
@@ -407,6 +416,17 @@ public func claudeUsageCard(snapshot: UsageSnapshot?, failureReason: String?, up
         }
     } else {
         blocks.append(.note("Waiting for first fetch…"))
+    }
+    if extrasEnabled {
+        if scanFailed {
+            blocks.append(.callout(UsageCallout(text: "Cost estimates unavailable",
+                                                detail: "The Claude log scan failed", severity: .warning)))
+        } else if let summary {
+            blocks += costBlocks(summary, source: "Claude Code", pricing: pricing, now: now,
+                                 calendar: calendar, locale: locale)
+        } else {
+            blocks.append(.note("Waiting for first scan…"))
+        }
     }
     return UsageCard(provider: .claude, title: "Claude", badge: nil,
                      freshness: freshnessText(updatedAt, now: now), blocks: blocks)
@@ -477,24 +497,8 @@ public func codexUsageCard(summary: CodexSummary?, scanFailed: Bool,
         blocks.append(.callout(UsageCallout(text: "Codex usage unavailable",
                                             detail: "The session-log scan failed", severity: .warning)))
     } else if let summary {
-        if summary.lastActivity != nil {
-            blocks.append(.stats(codexStats(summary)))
-            if summary.pricesAvailable, summary.last30DaysCost > 0, !summary.daily.isEmpty {
-                blocks.append(.dailyChart(codexDailyChart(summary, calendar: calendar, locale: locale)))
-            }
-            // Without prices every row would read "no price", which blames the models.
-            if summary.pricesAvailable, !summary.perModel.isEmpty {
-                blocks.append(.breakdown(codexModelBreakdown(summary.perModel)))
-            }
-        }
-        blocks.append(.note(codexActivityNote(summary, now: now)))
-        if !summary.pricesAvailable {
-            blocks.append(.note(pricing == .unavailable ? "Pricing unavailable" : "Loading prices…"))
-        } else if summary.unpricedModelCount > 0 {
-            let n = summary.unpricedModelCount
-            blocks.append(.note(n == 1 ? "1 model has no known price" : "\(n) models have no known price"))
-        }
-        blocks.append(.note("Costs are API-equivalent estimates (standard tier)"))
+        blocks += costBlocks(summary, source: "Codex", pricing: pricing, now: now,
+                             calendar: calendar, locale: locale)
     } else {
         blocks.append(.note("Waiting for first scan…"))
     }
@@ -502,6 +506,40 @@ public func codexUsageCard(summary: CodexSummary?, scanFailed: Bool,
     let badge = (plan?.planType ?? limits?.planType).map { $0.capitalized }
     return UsageCard(provider: .codex, title: "Codex", badge: badge,
                      freshness: freshnessText(updatedAt, now: now), blocks: blocks)
+}
+
+// MARK: - Cost blocks (Codex and Claude)
+
+/// Everything the local-log scan adds to a provider card: cost tiles, the daily
+/// chart, top models, the activity line and the price/footnote notes. Both cards
+/// build it from the same summary shape so they cannot drift apart.
+///
+/// `pricing` says why dollar figures are missing when `summary` was aggregated
+/// without a price book. Token counts always show; a dollar figure is never invented.
+private func costBlocks(_ summary: CodexSummary, source: String, pricing: PricingStatus, now: Date,
+                        calendar: Calendar, locale: Locale) -> [UsageCardBlock] {
+    var blocks: [UsageCardBlock] = []
+    if summary.lastActivity != nil {
+        blocks.append(.stats(usageStats(summary)))
+        if summary.pricesAvailable, summary.last30DaysCost > 0, !summary.daily.isEmpty {
+            blocks.append(.dailyChart(usageDailyChart(summary, calendar: calendar, locale: locale)))
+        }
+        // Without prices every row would read "no price", which blames the models.
+        if summary.pricesAvailable, !summary.perModel.isEmpty {
+            blocks.append(.breakdown(usageModelBreakdown(summary.perModel)))
+        }
+    }
+    blocks.append(.note(activityNote(summary, source: source, now: now)))
+    if !summary.pricesAvailable {
+        blocks.append(.note(pricing == .unavailable ? "Pricing unavailable" : "Loading prices…"))
+    } else if summary.unpricedModelCount > 0 {
+        let n = summary.unpricedModelCount
+        blocks.append(.note(n == 1 ? "1 model has no known price" : "\(n) models have no known price"))
+    }
+    // The logs only exist on this Mac: usage from another machine is not counted.
+    blocks.append(.note("Estimated from \(source) logs on this Mac"))
+    blocks.append(.note("Costs are API-equivalent estimates (standard tier)"))
+    return blocks
 }
 
 /// ChatGPT spend control, in credits or dollars. Pace uses the exact used/limit ratio, not
@@ -573,7 +611,7 @@ private func budgetDollars(_ dollars: Double) -> String {
     dollars < 10 ? formatCost(dollars) : String(format: "$%.0f", dollars.rounded())
 }
 
-private func codexStats(_ s: CodexSummary) -> [UsageStat] {
+private func usageStats(_ s: CodexSummary) -> [UsageStat] {
     func tokens(_ n: Int) -> String { "\(formatTokens(n)) tokens" }
     func cost(_ dollars: Double, _ unpriced: Bool) -> String {
         s.pricesAvailable ? formatCost(dollars, lowerBound: unpriced) : "–"
@@ -586,7 +624,7 @@ private func codexStats(_ s: CodexSummary) -> [UsageStat] {
     ]
 }
 
-private func codexDailyChart(_ s: CodexSummary, calendar: Calendar, locale: Locale) -> UsageDailyChart {
+private func usageDailyChart(_ s: CodexSummary, calendar: Calendar, locale: Locale) -> UsageDailyChart {
     let values = s.daily.map(\.cost)
     let dayFmt = DateFormatter()
     dayFmt.locale = locale
@@ -609,7 +647,7 @@ private func codexDailyChart(_ s: CodexSummary, calendar: Calendar, locale: Loca
 
 /// Top four models by 7-day cost; the tail folds into one "Other" row rather
 /// than growing the menu for every model a session ever touched.
-private func codexModelBreakdown(_ models: [CodexModelUsage]) -> UsageBreakdown {
+private func usageModelBreakdown(_ models: [CodexModelUsage]) -> UsageBreakdown {
     var rows: [(name: String, cost: Double?, tokens: Int)] = models.prefix(4).map {
         ($0.model, $0.cost, $0.totalTokens)
     }
@@ -630,8 +668,8 @@ private func codexModelBreakdown(_ models: [CodexModelUsage]) -> UsageBreakdown 
     })
 }
 
-private func codexActivityNote(_ s: CodexSummary, now: Date) -> String {
-    guard let last = s.lastActivity else { return "No Codex activity in the last 30 days" }
+private func activityNote(_ s: CodexSummary, source: String, now: Date) -> String {
+    guard let last = s.lastActivity else { return "No \(source) activity in the last 30 days" }
     let sessions: String
     switch s.sessionsToday {
     case 0:  sessions = "No sessions today"

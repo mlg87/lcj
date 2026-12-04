@@ -1696,6 +1696,8 @@ func testFailureWording() {
     expectEqual(codexLimitFailureText("no_token")?.title, "Codex not signed in", "wording: missing token")
     expectEqual(codexLimitFailureText("network")?.severity, .warning, "wording: Codex limit failures keep the budget meter")
     expect(codexLimitFailureText("something_new") != nil, "wording: unknown reasons still report")
+    expectEqual(claudeScanFailureText("no_projects_dir").title, "Claude logs not found", "wording: missing Claude projects folder")
+    expectEqual(claudeScanFailureText("scan_failed").title, "Claude log scan failed", "wording: other Claude scan failures")
     expectEqual(codexScanFailureText("no_sessions_dir").title, "Codex logs not found", "wording: missing sessions dir")
     expectEqual(codexScanFailureText("other").title, "Codex log scan failed", "wording: unknown scan failure")
 }
@@ -1719,6 +1721,181 @@ func testIssuesCard() {
     expectEqual(issuesCard([issues[1]], now: now)?.title, "1 issue", "issues card: singular title")
 }
 
+
+// MARK: - Claude log parsing, pricing and card
+
+/// One assistant log line. `output` varies between repeats of the same message (a
+/// repeat written mid-stream has a smaller count).
+func claudeLine(id: String? = "msg_1", req: String? = "req_1", at: String = "2026-08-26T19:00:00.000Z",
+                model: String = "claude-sonnet-x", input: Int = 10, output: Int = 5, cacheRead: Int = 0,
+                flatWrite: Int = 0, split: (Int, Int)? = nil, sidechain: Bool = false) -> String {
+    var usage = "\"input_tokens\":\(input),\"output_tokens\":\(output),\"cache_read_input_tokens\":\(cacheRead),"
+        + "\"cache_creation_input_tokens\":\(flatWrite)"
+    if let split {
+        usage += ",\"cache_creation\":{\"ephemeral_5m_input_tokens\":\(split.0),\"ephemeral_1h_input_tokens\":\(split.1)}"
+    }
+    let msgId = id.map { "\"id\":\"\($0)\"," } ?? ""
+    let reqId = req.map { ",\"requestId\":\"\($0)\"" } ?? ""
+    return "{\"type\":\"assistant\",\"isSidechain\":\(sidechain),\"timestamp\":\"\(at)\"\(reqId),"
+        + "\"message\":{\(msgId)\"model\":\"\(model)\",\"usage\":{\(usage)}}}"
+}
+
+func testParseClaudeLog() {
+    // Same message on three lines (streaming), then a second message.
+    let log = [
+        claudeLine(output: 10),
+        claudeLine(output: 50),
+        claudeLine(output: 50),
+        claudeLine(id: "msg_2", req: "req_2", at: "2026-08-26T19:05:00.000Z", input: 7, output: 3, sidechain: true),
+        #"{"type":"user","timestamp":"2026-08-26T19:00:00.000Z","message":{"role":"user","content":"hi"}}"#,
+        #"{"type":"assistant","timestamp":"2026-08-26T19:00:00.000Z","message":{"id":"m","model":"x"}}"#,
+        claudeLine(id: "msg_z", req: "req_z", input: 0, output: 0),
+        "not json",
+        claudeLine(id: "msg_3", req: "req_3", at: "garbage"),
+    ].joined(separator: "\n")
+    let turns = parseClaudeLog(log)
+    expectEqual(turns.count, 2, "claude log: repeated lines count once; lines without usage, zero usage, bad JSON and bad time are skipped")
+    expectEqual(turns.first?.outputTokens, 50, "claude log: the copy with the final output count is kept")
+    expectEqual(turns.last?.inputTokens, 7, "claude log: sidechain messages are included")
+    expectEqual(turns.first?.key, "msg_1|req_1", "claude log: key is message id + request id")
+
+    // A message with no ids cannot be matched, so identical lines are all kept.
+    expectEqual(parseClaudeLog([claudeLine(id: nil, req: nil), claudeLine(id: nil, req: nil)].joined(separator: "\n")).count, 2,
+                "claude log: lines with no ids are never merged")
+    // Id without a request id still dedupes on the id.
+    expectEqual(parseClaudeLog([claudeLine(req: nil), claudeLine(req: nil)].joined(separator: "\n")).count, 1,
+                "claude log: message id alone is a key")
+
+    // Cache writes: breakdown wins; flat-only goes to 5 minutes; an unexplained flat remainder too.
+    let split = parseClaudeLine(claudeLine(flatWrite: 300, split: (100, 200)))
+    expectEqual(split?.cacheWrite5mTokens, 100, "claude log: 5m write from the breakdown")
+    expectEqual(split?.cacheWrite1hTokens, 200, "claude log: 1h write from the breakdown")
+    let flat = parseClaudeLine(claudeLine(flatWrite: 300))
+    expectEqual(flat?.cacheWrite5mTokens, 300, "claude log: flat cache write with no breakdown is priced at the 5-minute rate")
+    expectEqual(flat?.cacheWrite1hTokens, 0, "claude log: flat cache write has no 1h part")
+    let partial = parseClaudeLine(claudeLine(flatWrite: 350, split: (100, 200)))
+    expectEqual(partial?.cacheWrite5mTokens, 150, "claude log: flat total beyond the breakdown goes to 5m")
+    expectEqual(parseClaudeLine(claudeLine(input: 0, output: 0, flatWrite: 5))?.cacheWrite5mTokens, 5,
+                "claude log: a cache-write-only message still counts")
+}
+
+func testClaudeCost() {
+    let book = fixturePriceBook()   // claude-sonnet-x: in 3e-6, out 1.5e-5, read 3e-7, 5m 3.75e-6, 1h 6e-6, >200k tier
+    let at = Date(timeIntervalSince1970: 1_790_000_000)
+    func cost(_ t: ClaudeTurn) -> Double? { costOfClaudeTurn(t, priceBook: book) }
+    // Cache reads are billed at the read rate, not the input rate, and 5m/1h writes at their own rates.
+    let t = ClaudeTurn(timestamp: at, model: "claude-sonnet-x", inputTokens: 1000, outputTokens: 500,
+                       cacheReadTokens: 2000, cacheWrite5mTokens: 100, cacheWrite1hTokens: 200)
+    expect(abs((cost(t) ?? 0) - 0.012675) < 1e-9, "claude cost: input + cache read + output + 5m + 1h write, got \(cost(t) ?? -1)")
+    // Input 150K alone is under the 200K tier; with 60K of cache reads the prompt is 210K and the tier applies.
+    let longPrompt = ClaudeTurn(timestamp: at, model: "claude-sonnet-x", inputTokens: 150_000, outputTokens: 1000,
+                                cacheReadTokens: 60_000)
+    expect(abs((cost(longPrompt) ?? 0) - 0.9405) < 1e-9, "claude cost: tier threshold counts cache reads, got \(cost(longPrompt) ?? -1)")
+    let shortPrompt = ClaudeTurn(timestamp: at, model: "claude-sonnet-x", inputTokens: 150_000, outputTokens: 1000)
+    expect(abs((cost(shortPrompt) ?? 0) - 0.4650) < 1e-9, "claude cost: below the threshold bills the base rates, got \(cost(shortPrompt) ?? -1)")
+    expect(cost(ClaudeTurn(timestamp: at, model: "claude-unknown", inputTokens: 1, outputTokens: 1)) == nil,
+           "claude cost: a model with no price has no cost")
+    expect(costOfClaudeTurn(t, priceBook: nil) == nil, "claude cost: no price book, no cost")
+}
+
+func testAggregateClaudeUsage() {
+    let (cal, now) = codexTestCalendar()   // 2026-08-26 14:00 Denver
+    func turn(_ key: String?, daysAgo: Int, hour: Int = 9, model: String = "claude-sonnet-x",
+              input: Int = 1000, output: Int = 100, cacheRead: Int = 0) -> ClaudeTurn {
+        let day = cal.date(byAdding: .day, value: -daysAgo, to: cal.startOfDay(for: now))!
+        return ClaudeTurn(timestamp: cal.date(byAdding: .hour, value: hour, to: day)!, model: model,
+                          inputTokens: input, outputTokens: output, cacheReadTokens: cacheRead, key: key)
+    }
+    // $ per turn at defaults: 1000*3e-6 + 100*1.5e-5 = $0.0045
+    let one = 0.0045
+    let files = [
+        "a.jsonl": [turn("m1", daysAgo: 0), turn("m2", daysAgo: 3), turn("m3", daysAgo: 20), turn("m4", daysAgo: 40)],
+        // A resumed session replays m1 and m2 into a second file: they must not count twice.
+        "b.jsonl": [turn("m1", daysAgo: 0), turn("m2", daysAgo: 3), turn("m5", daysAgo: 0, cacheRead: 10_000)],
+    ]
+    let s = aggregateClaudeUsage(turnsBySession: files, priceBook: fixturePriceBook(), now: now, calendar: cal)
+    // m5 adds 10K cache reads at 3e-7 = $0.003 on top of $0.0045.
+    expect(abs(s.todayCost - (2 * one + 0.003)) < 1e-9, "claude agg: today counts m1 and m5 once, got \(s.todayCost)")
+    expectEqual(s.todayTotal, 1100 + 11_100, "claude agg: total tokens include cache reads")
+    expect(abs(s.last7DaysCost - (3 * one + 0.003)) < 1e-9, "claude agg: 7 days adds m2, got \(s.last7DaysCost)")
+    expect(abs(s.last30DaysCost - (4 * one + 0.003)) < 1e-9, "claude agg: 30 days adds m3, excludes m4, got \(s.last30DaysCost)")
+    expect(abs(s.monthToDateCost - (4 * one + 0.003)) < 1e-9, "claude agg: month to date (Aug 6 is in August)")
+    expectEqual(s.daily.count, 30, "claude agg: 30-day daily series")
+    expectEqual(s.sessionsToday, 2, "claude agg: both files were active today")
+    expectEqual(s.perModel.map(\.model), ["claude-sonnet-x"], "claude agg: one model over 7 days")
+    expect(s.pricesAvailable && s.unpricedModelCount == 0 && !s.todayHasUnpriced, "claude agg: everything priced")
+
+    // An unpriced model adds tokens, no cost, flags every window it is in, and is counted once.
+    let mixed = aggregateClaudeUsage(turnsBySession: ["a.jsonl": [
+        turn("m1", daysAgo: 0), turn("x1", daysAgo: 0, model: "claude-mystery", input: 500, output: 5),
+        turn("x2", daysAgo: 20, model: "claude-mystery")]],
+        priceBook: fixturePriceBook(), now: now, calendar: cal)
+    expect(abs(mixed.todayCost - one) < 1e-9, "claude agg: unpriced model adds no cost")
+    expectEqual(mixed.todayTotal, 1100 + 505, "claude agg: unpriced model still adds tokens")
+    expect(mixed.todayHasUnpriced && mixed.last7DaysHasUnpriced && mixed.last30DaysHasUnpriced && mixed.monthToDateHasUnpriced,
+           "claude agg: windows containing an unpriced model are lower bounds")
+    expectEqual(mixed.unpricedModelCount, 1, "claude agg: the unpriced model is counted once")
+    expectEqual(mixed.perModel.map(\.model), ["claude-sonnet-x", "claude-mystery"], "claude agg: unpriced model ranks after priced ones")
+
+    // No price book: tokens only, nothing flagged as a lower bound.
+    let bare = aggregateClaudeUsage(turnsBySession: files, now: now, calendar: cal)
+    expect(!bare.pricesAvailable && bare.todayCost == 0 && !bare.todayHasUnpriced, "claude agg: no price book means no costs")
+
+    // A turn dated in the future is ignored.
+    let future = aggregateClaudeUsage(turnsBySession: ["a.jsonl": [
+        ClaudeTurn(timestamp: now.addingTimeInterval(3600), model: "claude-sonnet-x", inputTokens: 5, outputTokens: 5, key: "f")]],
+        priceBook: fixturePriceBook(), now: now, calendar: cal)
+    expect(future.lastActivity == nil && future.todayTotal == 0, "claude agg: future-dated turns are ignored")
+}
+
+func testClaudeUsageCardExtras() {
+    let (cal, now) = codexTestCalendar()
+    let en = Locale(identifier: "en_US")
+    let turns = [ClaudeTurn(timestamp: now.addingTimeInterval(-3600), model: "claude-sonnet-x", inputTokens: 1000,
+                            outputTokens: 100, key: "m1")]
+    let summary = aggregateClaudeUsage(turnsBySession: ["a": turns], priceBook: fixturePriceBook(), now: now, calendar: cal)
+    func kinds(_ card: UsageCard) -> [String] {
+        card.blocks.map {
+            switch $0 {
+            case .meter: return "meter"
+            case .stats: return "stats"
+            case .dailyChart: return "chart"
+            case .breakdown: return "models"
+            case .callout: return "callout"
+            case .note(let n): return "note:\(n)"
+            }
+        }
+    }
+    let spendOnly = UsageSnapshot.parse(usageBasedFixture.data(using: .utf8)!)
+    expect(spendOnly?.spendOnly != nil, "claude extras: fixture is a usage-based org")
+    let card = claudeUsageCard(snapshot: spendOnly, failureReason: nil, updatedAt: now, now: now, calendar: cal, locale: en,
+                               extrasEnabled: true, summary: summary)
+    expectEqual(Array(kinds(card).prefix(4)), ["meter", "stats", "chart", "models"],
+                "claude extras: tiles, chart and models sit beneath the spend meter")
+    expect(kinds(card).contains("note:Estimated from Claude Code logs on this Mac"), "claude extras: footnote names the source")
+    expect(card.blocks.contains { if case .stats(let t) = $0 { return t.map(\.label) == ["Today", "7 days", "30 days", "This month"] }; return false },
+           "claude extras: the same four tiles as Codex")
+
+    let off = claudeUsageCard(snapshot: spendOnly, failureReason: nil, updatedAt: now, now: now, calendar: cal, locale: en)
+    expectEqual(kinds(off), ["meter"], "claude extras: nothing is added without a Claude projects folder")
+    let waiting = claudeUsageCard(snapshot: spendOnly, failureReason: nil, updatedAt: now, now: now, calendar: cal, locale: en,
+                                  extrasEnabled: true)
+    expectEqual(kinds(waiting).last, "note:Waiting for first scan…", "claude extras: waiting note before the first scan")
+    let failed = claudeUsageCard(snapshot: spendOnly, failureReason: nil, updatedAt: now, now: now, calendar: cal, locale: en,
+                                 extrasEnabled: true, scanFailed: true)
+    expectEqual(kinds(failed), ["meter", "callout"], "claude extras: a failed scan leaves the meter and adds a callout")
+    let noPrices = claudeUsageCard(snapshot: spendOnly, failureReason: nil, updatedAt: now, now: now, calendar: cal, locale: en,
+                                   extrasEnabled: true,
+                                   summary: aggregateClaudeUsage(turnsBySession: ["a": turns], now: now, calendar: cal),
+                                   pricing: .unavailable)
+    expect(kinds(noPrices).contains("note:Pricing unavailable") && !kinds(noPrices).contains("chart"),
+           "claude extras: without prices the card says so and draws no chart")
+
+    // Codex shows the same footnote wording.
+    let codex = codexUsageCard(summary: aggregateCodexUsage(turnsBySession: [:], now: now, calendar: cal), scanFailed: false,
+                               plan: nil, planFailureReason: nil, budget: 100, updatedAt: now, now: now, calendar: cal, locale: en)
+    expect(kinds(codex).contains("note:Estimated from Codex logs on this Mac"), "codex card: footnote names the source")
+}
 
 print("Running ClusageTests…")
 testFullLiveFixture()
@@ -1777,6 +1954,10 @@ testPricingStaleness()
 testIssueCenterPricing()
 testFailureWording()
 testIssuesCard()
+testParseClaudeLog()
+testClaudeCost()
+testAggregateClaudeUsage()
+testClaudeUsageCardExtras()
 
 if failures == 0 {
     print("OK — all tests passed")

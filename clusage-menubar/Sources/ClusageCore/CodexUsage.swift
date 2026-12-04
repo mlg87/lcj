@@ -386,6 +386,41 @@ public func aggregateCodexUsage(
     now: Date = Date(),
     calendar: Calendar = .current
 ) -> CodexSummary {
+    aggregateUsage(
+        eventsBySession: turnsBySession,
+        timestamp: { $0.timestamp },
+        measure: { t in
+            UsageMeasure(totalTokens: t.totalTokens, outputTokens: t.outputTokens, model: t.model,
+                         cost: costOfCodexTurn(t, priceBook: priceBook))
+        },
+        limitStatus: limitStatus, pricesAvailable: priceBook != nil, now: now, calendar: calendar)
+}
+
+/// What the shared aggregation needs from one provider event.
+struct UsageMeasure {
+    let totalTokens: Int
+    let outputTokens: Int
+    let model: String?
+    /// nil when the model has no known price.
+    let cost: Double?
+}
+
+/// The windowing shared by the Codex and Claude summaries: today / rolling 7 days /
+/// rolling 30 days / month to date, the 30-day daily series and the 7-day model
+/// rollup. Providers differ only in how a log event becomes tokens and dollars.
+///
+/// WHY one implementation: the Claude card reuses the Codex card's tiles, chart
+/// and breakdown, so both must be built from the same summary shape, and two copies
+/// of the window arithmetic (DST days, future-dated lines, lower bounds) would drift.
+func aggregateUsage<Event>(
+    eventsBySession: [String: [Event]],
+    timestamp: (Event) -> Date,
+    measure: (Event) -> UsageMeasure,
+    limitStatus: CodexLimitStatus?,
+    pricesAvailable: Bool,
+    now: Date,
+    calendar: Calendar
+) -> CodexSummary {
     let startOfToday = calendar.startOfDay(for: now)
     guard let weekStart = calendar.date(byAdding: .day, value: -6, to: startOfToday),
           let monthWindowStart = calendar.date(byAdding: .day, value: -29, to: startOfToday),
@@ -413,41 +448,43 @@ public func aggregateCodexUsage(
     var dailyTokens = [Int](repeating: 0, count: 30)
     var dailyCost = [Double](repeating: 0, count: 30)
 
-    for (_, turns) in turnsBySession {
+    for (_, events) in eventsBySession {
         var sessionActiveToday = false
-        for t in turns {
+        for event in events {
+            let at = timestamp(event)
             // WHY after the guard: a clock-skewed or mis-stamped future line
             // would otherwise report recent activity while every window shows
             // zero usage, making the "no activity" row untrustworthy.
-            guard t.timestamp <= now else { continue }
+            guard at <= now else { continue }
+            let t = measure(event)
             if let la = lastActivity {
-                if t.timestamp > la { lastActivity = t.timestamp }
+                if at > la { lastActivity = at }
             } else {
-                lastActivity = t.timestamp
+                lastActivity = at
             }
-            let turnCost = costOfCodexTurn(t, priceBook: priceBook)
+            let turnCost = t.cost
             let cost = turnCost ?? 0
             // Without a book nothing can be priced; that is reported once through
             // pricesAvailable, not as a lower bound on every window.
-            let unpriced = priceBook != nil && turnCost == nil
-            if unpriced && (t.timestamp >= monthWindowStart || t.timestamp >= monthStart) {
+            let unpriced = pricesAvailable && turnCost == nil
+            if unpriced && (at >= monthWindowStart || at >= monthStart) {
                 unpricedModels.insert(t.model ?? "unknown")
             }
-            if t.timestamp >= monthWindowStart {
+            if at >= monthWindowStart {
                 window30Total += t.totalTokens
                 window30Cost += cost
                 if unpriced { window30Unpriced = true }
-                if let day = chartDayIndex(t.timestamp, dayStarts: dayStarts) {
+                if let day = chartDayIndex(at, dayStarts: dayStarts) {
                     dailyTokens[day] += t.totalTokens
                     dailyCost[day] += cost
                 }
             }
-            if t.timestamp >= monthStart {
+            if at >= monthStart {
                 mtdTotal += t.totalTokens
                 mtdCost += cost
                 if unpriced { mtdUnpriced = true }
             }
-            if t.timestamp >= weekStart {
+            if at >= weekStart {
                 weekTotal += t.totalTokens
                 weekOutput += t.outputTokens
                 weekCost += cost
@@ -456,7 +493,7 @@ public func aggregateCodexUsage(
                 perModelTokens[modelKey, default: 0] += t.totalTokens
                 if let turnCost { perModelCost[modelKey, default: 0] += turnCost }
             }
-            if t.timestamp >= startOfToday {
+            if at >= startOfToday {
                 todayTotal += t.totalTokens
                 todayOutput += t.outputTokens
                 todayCost += cost
@@ -494,7 +531,7 @@ public func aggregateCodexUsage(
         perModel: perModel, sessionsToday: sessionsToday,
         lastActivity: lastActivity, limitStatus: limitStatus,
         daily: daily,
-        pricesAvailable: priceBook != nil, unpricedModelCount: unpricedModels.count,
+        pricesAvailable: pricesAvailable, unpricedModelCount: unpricedModels.count,
         todayHasUnpriced: todayUnpriced, last7DaysHasUnpriced: weekUnpriced,
         last30DaysHasUnpriced: window30Unpriced, monthToDateHasUnpriced: mtdUnpriced)
 }

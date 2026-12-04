@@ -138,6 +138,14 @@ public func codexScanFailureText(_ reason: String) -> (title: String, detail: St
     }
 }
 
+/// Claude log-scan reasons (ClaudeScanner's vocabulary).
+public func claudeScanFailureText(_ reason: String) -> (title: String, detail: String) {
+    switch reason {
+    case "no_projects_dir": return ("Claude logs not found", "No projects folder under ~/.claude; run Claude Code once")
+    default:                return ("Claude log scan failed", "Check that ~/.claude/projects is readable")
+    }
+}
+
 // MARK: - Dropdown card
 
 /// The Issues section: one callout per issue, worst first. nil when there are none,

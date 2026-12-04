@@ -5,10 +5,11 @@
 /// (menuNeedsUpdate delegate) so the dropdown always shows fresh data: one drawn
 /// card per provider (MenuCardView, fed by ClusageCore.UsageCard), then actions.
 ///
-/// Four refresh lanes share one cadence: the claude.ai limit fetch (UsageFetcher),
-/// the Codex local session-log scan (CodexScanner), the ChatGPT monthly
-/// spend-control fetch (CodexPlanFetcher), and the LiteLLM price book (PricingStore,
-/// at most one request per 24 hours). The Codex lanes are no-ops on Macs
+/// Five refresh lanes share one cadence: the claude.ai limit fetch (UsageFetcher),
+/// the Claude Code log scan (ClaudeScanner), the Codex local session-log scan
+/// (CodexScanner), the ChatGPT monthly spend-control fetch (CodexPlanFetcher), and
+/// the LiteLLM price book (PricingStore, at most one request per 24 hours, and only
+/// while a provider's cost extras are showing). The Codex lanes are no-ops on Macs
 /// without a Codex install — the scanner degrades before touching the network,
 /// and the plan fetcher stops at the missing ~/.codex/auth.json.
 
@@ -43,6 +44,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     /// thread in synchronous file I/O, and can land out of order — a slow older
     /// scan overwriting latestCodexState with staler data than is on screen.
     private var scanInFlight = false
+    private var latestClaudeScanState: ClaudeScanState?
+    /// Same guard as `scanInFlight`, for the Claude log scan.
+    private var claudeScanInFlight = false
 
     // MARK: Pricing
     private let pricingStore = PricingStore()
@@ -175,18 +179,34 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             // clear; drop it rather than badge something the user turned off.
             issueCenter.reportSuccess(.claudeUsage)
         }
-        if visibility.codex && CodexScanner.isCodexInstalled() {
-            // Prices are only needed for Codex costs today; start the fetch with
-            // the other lanes so it never waits behind a scan.
+        let codexOn = visibility.codex && CodexScanner.isCodexInstalled()
+        let claudeExtrasOn = claudeExtrasEnabled
+        // Prices serve both providers' cost extras; start the fetch with the other
+        // lanes so it never waits behind a scan.
+        if codexOn || claudeExtrasOn {
             refreshPricingIfNeeded()
+        } else {
+            issueCenter.reportSuccess(.pricing)
+        }
+        if codexOn {
             planFetcher.fetchNow()
             scanCodexNow()
         } else {
             issueCenter.reportSuccess(.codexLimit)
             issueCenter.reportSuccess(.codexScan)
-            issueCenter.reportSuccess(.pricing)
-            redraw()
         }
+        if claudeExtrasOn {
+            scanClaudeNow()
+        } else {
+            issueCenter.reportSuccess(.claudeScan)
+        }
+        if !codexOn || !claudeExtrasOn { redraw() }
+    }
+
+    /// Cost extras on the Claude card need the card to be visible and a Claude
+    /// projects folder to read, the same rule the Codex column follows.
+    private var claudeExtrasEnabled: Bool {
+        ProviderVisibilityStore.load().claude && ClaudeScanner.hasLogs()
     }
 
     // MARK: Issue reporting
@@ -231,6 +251,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
     }
 
+    private func reportClaudeScan(_ state: ClaudeScanState) {
+        switch state {
+        case .ok:
+            issueCenter.reportSuccess(.claudeScan)
+        case .degraded(let reason, let at):
+            let text = claudeScanFailureText(reason)
+            // A local filesystem problem that a retry will not fix by itself.
+            issueCenter.reportFailure(.claudeScan, transient: false, severity: .warning,
+                                      title: text.title, detail: text.detail, now: at)
+        }
+    }
+
     /// Load the cached price book, then ask the server if the cache is over 24
     /// hours old. Everything blocking (file read, 5 MB download, JSON filter)
     /// runs off the main thread; only the results are applied here.
@@ -257,12 +289,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
     }
 
-    /// Use `book` when it differs from the current one and re-price the Codex
-    /// history. The per-file scan cache makes that re-scan cheap.
+    /// Use `book` when it differs from the current one and re-price the Codex and
+    /// Claude history. The per-file scan caches make those re-scans cheap.
     private func adoptPriceBook(_ book: PriceBook?) {
         guard let book, book != priceBook else { return }
         priceBook = book
         if ProviderVisibilityStore.load().codex && CodexScanner.isCodexInstalled() { scanCodexNow() }
+        if claudeExtrasEnabled { scanClaudeNow() }
     }
 
     private var pricingStatus: PricingStatus {
@@ -288,6 +321,26 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 // Prices landed while this scan ran (the guard above dropped that
                 // request), so the result is unpriced or stale-priced: go again.
                 if self.priceBook != book { self.scanCodexNow() }
+            }
+        }
+    }
+
+    /// Same shape as `scanCodexNow`: the scan reads hundreds of MB on first run, so
+    /// it never runs on the main actor.
+    private func scanClaudeNow() {
+        guard !claudeScanInFlight else { return }
+        claudeScanInFlight = true
+        let book = priceBook
+        Task.detached(priority: .utility) {
+            let state = ClaudeScanner.shared.scan(priceBook: book)
+            await MainActor.run { [weak self] in
+                guard let self else { return }
+                self.claudeScanInFlight = false
+                self.latestClaudeScanState = state
+                self.reportClaudeScan(state)
+                self.redraw()
+                // Prices landed while this scan ran: this result is stale-priced.
+                if self.priceBook != book, self.claudeExtrasEnabled { self.scanClaudeNow() }
             }
         }
     }
@@ -479,14 +532,26 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     private func claudeCard(now: Date) -> UsageCard {
+        var summary: ClaudeSummary?
+        var scanFailed = false
+        switch latestClaudeScanState {
+        case .ok(let s, _)?:  summary = s
+        case .degraded?:      scanFailed = true
+        case nil:             break
+        }
+        let enabled = claudeExtrasEnabled
+        let pricing = pricingStatus
         switch latestState {
         case .ok(let snap, let updatedAt)?:
             return claudeUsageCard(snapshot: snap, failureReason: nil, updatedAt: updatedAt, now: now,
-                                   workingDays: WorkingDaysStore.load())
+                                   workingDays: WorkingDaysStore.load(), extrasEnabled: enabled,
+                                   summary: summary, scanFailed: scanFailed, pricing: pricing)
         case .degraded(let reason, let updatedAt)?:
-            return claudeUsageCard(snapshot: nil, failureReason: reason, updatedAt: updatedAt, now: now)
+            return claudeUsageCard(snapshot: nil, failureReason: reason, updatedAt: updatedAt, now: now,
+                                   extrasEnabled: enabled, summary: summary, scanFailed: scanFailed, pricing: pricing)
         case nil:
-            return claudeUsageCard(snapshot: nil, failureReason: nil, updatedAt: nil, now: now)
+            return claudeUsageCard(snapshot: nil, failureReason: nil, updatedAt: nil, now: now,
+                                   extrasEnabled: enabled, summary: summary, scanFailed: scanFailed, pricing: pricing)
         }
     }
 
