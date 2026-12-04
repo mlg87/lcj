@@ -15,7 +15,9 @@
 /// column works. Note limit/used/remaining are JSON *strings*; percents are
 /// numbers; reset_at is epoch seconds. Since Dec 2026 the limit may also carry
 /// `"unit":"usd"` (group-based spend controls), meaning the amounts are dollars, not
-/// credits; with no `unit` they are credits. Undocumented internal endpoint (same
+/// credits; with no `unit` (or `"credit"`) they are credits. Any other unit is not one we
+/// can label, so parse returns nil rather than show it as credits; the Codex client
+/// (codex-rs/backend-client map_individual_limit) does the same. Undocumented internal endpoint (same
 /// gray area as the claude.ai usage endpoint) — parse defensively and degrade
 /// to the dollar-budget barometer when absent.
 
@@ -77,6 +79,10 @@ public struct CodexPlanUsage: Equatable, Sendable {
               let spend = doc["spend_control"] as? [String: Any],
               let limit = spend["individual_limit"] as? [String: Any]
         else { return nil }
+
+        // Only "credit" (or absent) and "usd" are known; an unknown unit would be mislabelled.
+        if let unit = limit["unit"] as? String, !unit.isEmpty,
+           !["credit", "usd"].contains(unit.lowercased()) { return nil }
 
         // limit/used/remaining arrive as strings; be tolerant of numbers too.
         func credits(_ key: String) -> Double? {

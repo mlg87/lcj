@@ -1130,6 +1130,15 @@ func testCodexUsdLimit() {
                                      updatedAt: now, now: now, calendar: cal, locale: en)).first
     expectEqual(card?.title, "Monthly spend", "codex usd: the meter says spend, not credits")
     expectEqual(card?.subtitle, "$1.46 / $1,000.02", "codex usd: amounts are dollars")
+    // The Codex client's unit set: absent and "credit" are credits; anything else is not labelled.
+    func unitBody(_ unit: String?) -> Data {
+        let u = unit.map { #""unit":"\#($0)","# } ?? ""
+        return Data(#"{"spend_control":{"reached":false,"individual_limit":{\#(u)"limit":"4300","used":"100","remaining":"4200","used_percent":2,"reset_at":1788220801}}}"#.utf8)
+    }
+    expect(CodexPlanUsage.parse(unitBody(nil))?.isUSD == false, "codex unit: absent means credits")
+    expect(CodexPlanUsage.parse(unitBody("credit")) != nil && CodexPlanUsage.parse(unitBody("credit"))?.isUSD == false,
+           "codex unit: \"credit\" means credits")
+    expect(CodexPlanUsage.parse(unitBody("eur")) == nil, "codex unit: an unknown unit is not shown as credits")
     // No unit field: still credits, as before.
     let legacy = CodexPlanUsage(limitCredits: 4300, usedCredits: 100, remainingCredits: 4200, usedPercent: 2,
                                 resetsAt: nil, reached: false)
