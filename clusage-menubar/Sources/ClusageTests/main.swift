@@ -1898,6 +1898,21 @@ func testClaudeUsageCardExtras() {
     expect(kinds(codex).contains("note:Estimated from Codex logs on this Mac"), "codex card: footnote names the source")
 }
 
+func testPaceTooltip() {
+    let head = "At an even pace you'd be at 22% by now."
+    expectEqual(paceTooltip(pacePercent: 22.4, status: UsageStatusText("22% in reserve", .normal)),
+                head + " You're under that, with 22% in reserve.", "pace tooltip: under")
+    expectEqual(paceTooltip(pacePercent: 22, status: UsageStatusText("Runs out in 2h 10m", .warning)),
+                head + " You're past that. Runs out in 2h 10m.", "pace tooltip: over with a run-out")
+    expectEqual(paceTooltip(pacePercent: 22, status: UsageStatusText("11% in deficit", .warning)),
+                head + " You're past that, with 11% in deficit.", "pace tooltip: over, deficit fallback")
+    expectEqual(paceTooltip(pacePercent: 22, status: UsageStatusText("On pace", .normal)),
+                head + " You're right on it.", "pace tooltip: on the line")
+    expectEqual(paceTooltip(pacePercent: 22, status: UsageStatusText("Limit reached", .critical)),
+                head + " Limit reached.", "pace tooltip: limit reached")
+    expectEqual(paceTooltip(pacePercent: 22, status: nil), head, "pace tooltip: no verdict")
+}
+
 func testCollapsibleSections() {
     let (cal, now) = codexTestCalendar()
     let en = Locale(identifier: "en_US")
@@ -2027,6 +2042,7 @@ testClaudeCost()
 testAggregateClaudeUsage()
 testClaudeUsageCardExtras()
 testCollapsibleSections()
+testPaceTooltip()
 
 if failures == 0 {
     print("OK — all tests passed")

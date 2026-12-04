@@ -257,8 +257,8 @@ final class MenuCardView: NSView, NSViewToolTipOwner {
         value.draw(at: NSPoint(x: contentRight - valueSize.width, y: y))
         Self.drawTruncated(title, x: contentLeft, y: y, maxWidth: contentW - valueSize.width - 10)
 
-        let barTop = y + Self.meterLine1H + 4 + Self.markerOverhang
-        drawMeterBar(m, rect: NSRect(x: contentLeft, y: barTop, width: contentW, height: Self.barH))
+        drawMeterBar(m, rect: meterBarRect(y: y))
+        let barTop = meterBarRect(y: y).minY
 
         let line3Y = barTop + Self.barH + Self.markerOverhang + 3
         var statusW: CGFloat = 0
@@ -267,6 +267,11 @@ final class MenuCardView: NSView, NSViewToolTipOwner {
         }
         Self.drawTruncated(Self.text(m.detail, Self.smallFont, .secondaryLabelColor),
                            x: contentLeft, y: line3Y, maxWidth: contentW - statusW - 10)
+    }
+
+    /// The bar's rect for a meter block starting at `y`; shared by drawing and the pace-marker tooltip.
+    private func meterBarRect(y: CGFloat) -> NSRect {
+        NSRect(x: contentLeft, y: y + Self.meterLine1H + 4 + Self.markerOverhang, width: contentW, height: Self.barH)
     }
 
     /// "10% used" → bold "10%" + quiet " used"; "–" stays as is.
@@ -549,11 +554,24 @@ final class MenuCardView: NSView, NSViewToolTipOwner {
         removeAllToolTips()
         toolTipText.removeAll()
         for (block, y) in blockOrigins() {
-            guard case .dailyChart(let chart) = block else { continue }
-            let (slots, _) = chartColumns(chart, y: y)
-            for (i, slot) in slots.enumerated() where chart.tooltips.indices.contains(i) {
-                let tag = addToolTip(slot, owner: self, userData: nil)
-                toolTipText[tag] = chart.tooltips[i]
+            switch block {
+            case .dailyChart(let chart):
+                let (slots, _) = chartColumns(chart, y: y)
+                for (i, slot) in slots.enumerated() where chart.tooltips.indices.contains(i) {
+                    let tag = addToolTip(slot, owner: self, userData: nil)
+                    toolTipText[tag] = chart.tooltips[i]
+                }
+            case .meter(let m):
+                // The pace marker is a bare line, so say what it means on hover.
+                guard let pace = m.paceMarkerPercent else { continue }
+                let bar = meterBarRect(y: y)
+                let x = bar.minX + bar.width * CGFloat(min(100, max(0, pace))) / 100
+                let hit = NSRect(x: x - 6, y: bar.minY - Self.markerOverhang, width: 12,
+                                 height: bar.height + 2 * Self.markerOverhang)
+                let tag = addToolTip(hit, owner: self, userData: nil)
+                toolTipText[tag] = paceTooltip(pacePercent: pace, status: m.status)
+            default:
+                continue
             }
         }
     }

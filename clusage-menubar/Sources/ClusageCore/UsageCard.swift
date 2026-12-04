@@ -41,6 +41,19 @@ public struct UsageStatusText: Equatable, Sendable {
 }
 
 /// One limit: title line, bar with pace marker, reset line with pace verdict.
+/// Hover text for a meter's pace marker: where an even spread would be, then the
+/// meter's own pace verdict restated against the line. Reusing `status` keeps the
+/// tooltip from ever disagreeing with the text under the bar.
+public func paceTooltip(pacePercent: Double, status: UsageStatusText?) -> String {
+    let head = "At an even pace you'd be at \(Int(pacePercent.rounded()))% by now."
+    guard let text = status?.text else { return head }
+    if text == "On pace" { return head + " You're right on it." }
+    if text.hasSuffix("in reserve") { return head + " You're under that, with \(text)." }
+    if text.hasSuffix("in deficit") { return head + " You're past that, with \(text)." }
+    if text.hasPrefix("Runs out") { return head + " You're past that. \(text)." }
+    return head + " \(text)."   // "Limit reached"
+}
+
 public struct UsageMeter: Equatable, Sendable {
     public let title: String
     public let subtitle: String?
