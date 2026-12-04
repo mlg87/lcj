@@ -487,9 +487,9 @@ func testCodexPlanUsageParse() {
     """.data(using: .utf8)!
     if let plan = CodexPlanUsage.parse(whamBody) {
         expectEqual(plan.usedPercent, 84, "plan: used_percent parsed")
-        expect(abs(plan.limitCredits - 4300) < 0.001, "plan: string limit parsed to Double")
-        expect(abs(plan.usedCredits - 3604.3499) < 0.001, "plan: string used parsed")
-        expect(abs(plan.remainingCredits - 695.6501) < 0.001, "plan: string remaining parsed")
+        expect(abs(plan.limitAmount - 4300) < 0.001, "plan: string limit parsed to Double")
+        expect(abs(plan.usedAmount - 3604.3499) < 0.001, "plan: string used parsed")
+        expect(abs(plan.remainingAmount - 695.6501) < 0.001, "plan: string remaining parsed")
         expectEqual(plan.resetsAt, Date(timeIntervalSince1970: 1788220801), "plan: reset_at epoch parsed")
         expect(!plan.reached, "plan: reached false")
         expectEqual(plan.planType, "business", "plan: top-level plan_type parsed for the dropdown badge")
@@ -672,7 +672,7 @@ func testCodexPlanUsageDefensiveBranches() {
     if let zero = CodexPlanUsage.parse(#"{"spend_control":{"individual_limit":{"limit":0,"used":50}}}"#
         .data(using: .utf8)!) {
         expectEqual(zero.usedPercent, 0, "plan: zero limit never divides by zero")
-        expect(zero.remainingCredits == 0, "plan: remaining floors at zero when used exceeds limit")
+        expect(zero.remainingAmount == 0, "plan: remaining floors at zero when used exceeds limit")
     } else {
         expect(false, "plan: zero limit still parses")
     }
@@ -1238,7 +1238,7 @@ func testWorkingDaysCards() {
 
     // Codex credits: a calendar-month reset follows the same setting, any other reset ignores it.
     func creditPace(resetsAt: Date, _ days: WorkingDaysSettings) -> Double? {
-        let plan = CodexPlanUsage(limitCredits: 4300, usedCredits: 100, remainingCredits: 4200, usedPercent: 2,
+        let plan = CodexPlanUsage(limitAmount: 4300, usedAmount: 100, remainingAmount: 4200, usedPercent: 2,
                                   resetsAt: resetsAt, reached: false)
         return meters(codexUsageCard(summary: nil, scanFailed: false, plan: plan, planFailureReason: nil, budget: 100,
                                      updatedAt: now, now: now, calendar: cal, locale: en, workingDays: days))
@@ -1249,6 +1249,77 @@ func testWorkingDaysCards() {
     let midMonth = cal.date(byAdding: .day, value: 5, to: now)!
     expectEqual(creditPace(resetsAt: midMonth, trimmed), creditPace(resetsAt: midMonth, .disabled),
                 "working-days card: a non-calendar reset is unchanged")
+}
+
+/// ChatGPT group-based spend controls report dollars: `"unit":"usd"` on the limit.
+func testCodexUsdLimit() {
+    let (cal, now) = codexTestCalendar()
+    let en = Locale(identifier: "en_US")
+    let body = #"{"plan_type":"ent26","spend_control":{"reached":false,"individual_limit":{"source":"group_based_spend_controls","unit":"usd","limit":"1000.02","used":"1.4616199731826782","remaining":"998.5583800268173","used_percent":0,"remaining_percent":100,"reset_after_seconds":2418046,"reset_at":1798761600}}}"#
+    let plan = CodexPlanUsage.parse(Data(body.utf8))
+    expectEqual(plan?.unit, .usd, "codex usd: the unit field is read")
+    expectEqual(plan?.formatAmount(plan?.usedAmount ?? 0, locale: en), "$1.46", "codex usd: exact dollars in the dropdown")
+    expectEqual(plan?.formatAmount(1000.02, locale: en, whole: true), "$1000", "codex usd: whole dollars, no grouping, in the menu bar")
+    let card = meters(codexUsageCard(summary: nil, scanFailed: false, plan: plan, planFailureReason: nil, budget: 100,
+                                     updatedAt: now, now: now, calendar: cal, locale: en)).first
+    expectEqual(card?.title, "Monthly spend", "codex usd: the meter says spend, not credits")
+    // Same layout as Claude's "Monthly spend" meter: remaining beside the title, used of limit.
+    expectEqual(card?.subtitle, "$998.56 remaining", "codex usd: remaining in dollars")
+    expectEqual(card?.valueText, "$1.46 of $1,000.02", "codex usd: used of limit in dollars")
+    // The Codex client's unit set: absent and "credit" are credits; anything else is not labelled.
+    func unitBody(_ unit: String?) -> Data {
+        let u = unit.map { #""unit":"\#($0)","# } ?? ""
+        return Data(#"{"spend_control":{"reached":false,"individual_limit":{\#(u)"limit":"4300","used":"100","remaining":"4200","used_percent":2,"reset_at":1788220801}}}"#.utf8)
+    }
+    let creditsPlan = CodexPlanUsage.parse(unitBody(nil))
+    expectEqual(creditsPlan?.unit, .credits, "codex unit: absent means credits")
+    expectEqual(CodexPlanUsage.parse(unitBody("credit"))?.unit, .credits, "codex unit: \"credit\" means credits")
+    // Unknown unit: the limit is kept (gauge, pace, reached) and amounts show as plain numbers.
+    let eur = CodexPlanUsage.parse(unitBody("eur"))
+    expectEqual(eur?.unit, .unrecognized, "codex unit: an unknown unit is kept, unlabelled")
+    expectEqual(eur?.formatAmount(1234.5, locale: en), "1,234.5", "codex unit: unknown unit shows a plain number")
+    expectEqual(eur?.formatAmount(1234.5, locale: en, whole: true), "1235", "codex unit: unknown unit, whole")
+    let numeric = CodexPlanUsage.parse(Data(#"{"spend_control":{"reached":true,"individual_limit":{"unit":5,"limit":"10","used":"4","remaining":"6","used_percent":40,"reset_at":1788220801}}}"#.utf8))
+    expect(numeric?.unit == .unrecognized && numeric?.reached == true, "codex unit: a non-string unit is unknown, not credits, and reached survives")
+    let nullUnit = CodexPlanUsage.parse(Data(#"{"spend_control":{"reached":false,"individual_limit":{"unit":null,"limit":"10","used":"4","remaining":"6","used_percent":40,"reset_at":1788220801}}}"#.utf8))
+    expectEqual(nullUnit?.unit, .credits, "codex unit: null unit means credits")
+    let eurCard = meters(codexUsageCard(summary: nil, scanFailed: false, plan: eur, planFailureReason: nil, budget: 100,
+                                        updatedAt: now, now: now, calendar: cal, locale: en)).first
+    expectEqual(eurCard?.title, "Monthly limit", "codex unit: unknown unit title")
+    expectEqual(eurCard?.subtitle, "100 / 4,300", "codex unit: unknown unit subtitle is X / Y")
+    expectEqual(CodexPlanUsage.parse(unitBody("USD"))?.unit, .usd, "codex unit: unit match is case-insensitive")
+    expectEqual(CodexPlanUsage.parse(unitBody("Credit"))?.unit, .credits, "codex unit: \"Credit\" means credits")
+    expectEqual(CodexPlanUsage.parse(unitBody(""))?.unit, .credits, "codex unit: empty unit means credits")
+    // "nan"/"inf" parse as Doubles, and a value past Int.max would trap the menu bar's Int
+    // conversions: reject both.
+    for bad in ["nan", "inf", "-inf", "1e30"] {
+        let limitBad = #"{"spend_control":{"individual_limit":{"limit":"\#(bad)","used":"1"}}}"#
+        let usedBad = #"{"spend_control":{"individual_limit":{"limit":"10","used":"\#(bad)"}}}"#
+        expect(CodexPlanUsage.parse(Data(limitBad.utf8)) == nil, "codex parse: limit \(bad) is rejected")
+        expect(CodexPlanUsage.parse(Data(usedBad.utf8)) == nil, "codex parse: used \(bad) is rejected")
+        let remainingBad = #"{"spend_control":{"individual_limit":{"limit":"10","used":"4","remaining":"\#(bad)"}}}"#
+        expectEqual(CodexPlanUsage.parse(Data(remainingBad.utf8))?.remainingAmount, 6,
+                    "codex parse: remaining \(bad) falls back to limit - used")
+    }
+    // No unit field: still credits, as before.
+    let legacy = CodexPlanUsage(limitAmount: 4300, usedAmount: 100, remainingAmount: 4200, usedPercent: 2,
+                                resetsAt: nil, reached: false)
+    expectEqual(legacy.unit, .credits, "codex credits: no unit means credits")
+    expectEqual(creditsPlan?.formatAmount(4300, locale: en), "4,300", "codex credits: grouped whole number")
+    expectEqual(legacy.formatAmount(4300.4, whole: true), "4300", "codex credits: whole, no grouping")
+    // formatAmount edge cases (dollars).
+    expectEqual(plan?.formatAmount(0.4, locale: en, whole: true), "$0", "codex usd: whole rounds down")
+    expectEqual(plan?.formatAmount(999.5, locale: en, whole: true), "$1000", "codex usd: whole rounds up")
+    expectEqual(plan?.formatAmount(0, locale: en), "$0.00", "codex usd: zero")
+    expectEqual(plan?.formatAmount(1_234_567.891, locale: en), "$1,234,567.89", "codex usd: grouped cents")
+    expectEqual(plan?.formatAmount(1_234_567.891, locale: en, whole: true), "$1234568", "codex usd: whole ungrouped")
+    expectEqual(plan?.formatAmount(.nan, locale: en), "–", "codex usd: NaN renders as a dash")
+    expectEqual(plan?.formatAmount(.infinity, locale: en, whole: true), "–", "codex usd: inf renders as a dash")
+    expectEqual(legacy.formatAmount(.nan), "–", "codex credits: NaN renders as a dash")
+    expectEqual(legacy.formatAmount(.infinity, whole: true), "–", "codex credits: inf renders as a dash")
+    // U+00A0 before the symbol: de_DE puts a no-break space between amount and currency.
+    expectEqual(plan?.formatAmount(1.46, locale: Locale(identifier: "de_DE")), "1,46\u{00A0}$",
+                "codex usd: de_DE locale formatting")
 }
 
 func testCodexUsageCard() {
@@ -1265,7 +1336,7 @@ func testCodexUsageCard() {
     let reset = cal.date(byAdding: .day, value: 5, to: now)!
 
     // 4,279 of 4,300 rounds to 100% but is not reached: pace works from the exact ratio.
-    let nearly = CodexPlanUsage(limitCredits: 4300, usedCredits: 4279, remainingCredits: 21, usedPercent: 100,
+    let nearly = CodexPlanUsage(limitAmount: 4300, usedAmount: 4279, remainingAmount: 21, usedPercent: 100,
                                 resetsAt: reset, reached: false, planType: "business")
     let card = codexUsageCard(summary: light, scanFailed: false, plan: nearly, planFailureReason: nil, budget: 100,
                               updatedAt: now, now: now, calendar: cal, locale: en)
@@ -1283,7 +1354,7 @@ func testCodexUsageCard() {
     expect(has(card) { if case .dailyChart = $0 { return true }; return false }, "codex card: daily chart")
     expect(has(card) { if case .breakdown = $0 { return true }; return false }, "codex card: top models")
 
-    let reached = CodexPlanUsage(limitCredits: 4300, usedCredits: 4300, remainingCredits: 0, usedPercent: 100,
+    let reached = CodexPlanUsage(limitAmount: 4300, usedAmount: 4300, remainingAmount: 0, usedPercent: 100,
                                  resetsAt: reset, reached: true)
     let blocked = codexUsageCard(summary: light, scanFailed: false, plan: reached, planFailureReason: nil,
                                  budget: 100, updatedAt: now, now: now, calendar: cal, locale: en)
@@ -1352,6 +1423,7 @@ testBudgetMonthLabel()
 testUsageBasedSpendCard()
 testWorkingDays()
 testWorkingDaysCards()
+testCodexUsdLimit()
 testCodexUsageCard()
 testWeeklyOnlyParse()
 testBindingWeekly()

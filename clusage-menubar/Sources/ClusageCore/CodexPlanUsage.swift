@@ -2,7 +2,7 @@
 ///
 /// GET https://chatgpt.com/backend-api/wham/usage (the same internal endpoint
 /// the ChatGPT Codex usage page calls) reports, for workspaces with spend
-/// controls enabled, a monthly per-user credit limit:
+/// controls enabled, a monthly per-user limit, in credits or dollars:
 ///
 ///   {"plan_type":"business", ...,
 ///    "spend_control":{"reached":false,"individual_limit":{
@@ -16,14 +16,47 @@
 /// numbers; reset_at is epoch seconds. Undocumented internal endpoint (same
 /// gray area as the claude.ai usage endpoint) — parse defensively and degrade
 /// to the dollar-budget barometer when absent.
+///
+/// The limit may also carry `"unit":"usd"` (seen with `source: group_based_spend_controls`),
+/// meaning the amounts are dollars; an absent unit or `"credit"` means credits. Any other
+/// unit is kept but not labelled: the gauge, pace and reset do not depend on the unit, so
+/// the card shows the amounts as plain numbers ("X / Y"). The Codex client instead drops the
+/// whole limit for an unknown unit (see
+/// https://github.com/openai/codex/blob/986dc881/codex-rs/backend-client/src/client.rs,
+/// `map_individual_limit`; the `unit` field was added to the client schema in that commit,
+/// 2026-12-02); we keep the limit so a "limit reached" block is not hidden.
 
 import Foundation
 
-/// Monthly credit spend-control state for the signed-in Codex user.
+/// The unit of a spend-control limit (`individual_limit.unit`).
+public enum CodexLimitUnit: Equatable, Sendable {
+    /// Absent, null, empty or `"credit"`.
+    case credits
+    /// `"usd"`.
+    case usd
+    /// Any other value, including a non-string one: the limit is kept and its amounts are shown
+    /// as plain numbers rather than mislabelled.
+    case unrecognized
+
+    /// Matched case-insensitively, a superset of the Codex client's exact match.
+    init(json value: Any?) {
+        guard let value, !(value is NSNull) else { self = .credits; return }
+        guard let s = value as? String else { self = .unrecognized; return }
+        switch s.lowercased() {
+        case "", "credit": self = .credits
+        case "usd": self = .usd
+        default: self = .unrecognized
+        }
+    }
+}
+
+/// Monthly spend-control state (limit in credits, or dollars when `unit` is `.usd`)
+/// for the signed-in Codex user.
 public struct CodexPlanUsage: Equatable, Sendable {
-    public let limitCredits: Double
-    public let usedCredits: Double
-    public let remainingCredits: Double
+    /// Amounts are in `unit`.
+    public let limitAmount: Double
+    public let usedAmount: Double
+    public let remainingAmount: Double
     /// 0–100 as reported (clamped).
     public let usedPercent: Int
     public let resetsAt: Date?
@@ -31,16 +64,40 @@ public struct CodexPlanUsage: Equatable, Sendable {
     public let reached: Bool
     /// Top-level plan_type ("business", "plus", …), shown as the dropdown badge.
     public let planType: String?
+    public let unit: CodexLimitUnit
 
-    public init(limitCredits: Double, usedCredits: Double, remainingCredits: Double,
-                usedPercent: Int, resetsAt: Date?, reached: Bool, planType: String? = nil) {
-        self.limitCredits = limitCredits
-        self.usedCredits = usedCredits
-        self.remainingCredits = remainingCredits
+    /// Largest amount `parse` accepts. WHY: real limits are far below this, and staying under
+    /// Int.max (~9.2e18) keeps the menu bar's Int conversions from trapping on a bogus value.
+    static let maxAmount = 1e15
+
+    public init(limitAmount: Double, usedAmount: Double, remainingAmount: Double,
+                usedPercent: Int, resetsAt: Date?, reached: Bool, planType: String? = nil,
+                unit: CodexLimitUnit = .credits) {
+        self.limitAmount = limitAmount
+        self.usedAmount = usedAmount
+        self.remainingAmount = remainingAmount
         self.usedPercent = usedPercent
         self.resetsAt = resetsAt
         self.reached = reached
         self.planType = planType
+        self.unit = unit
+    }
+
+    /// An amount in the limit's unit. Dollars: "$1.46" (exact). Credits: a whole number. An
+    /// unrecognized unit: a plain number with up to 2 decimals. `whole` rounds to whole units
+    /// without grouping ("$1000", "4300") for the menu bar, where width is scarce. Non-finite
+    /// values render as "–".
+    public func formatAmount(_ value: Double, locale: Locale = .autoupdatingCurrent, whole: Bool = false) -> String {
+        guard value.isFinite else { return "–" }
+        let fraction: (min: Int, max: Int)
+        switch unit {
+        case .usd: fraction = whole ? (0, 0) : (2, 2)
+        case .credits: fraction = (0, 0)
+        case .unrecognized: fraction = (0, whole ? 0 : 2)
+        }
+        return formatLocalizedNumber(value, currencyCode: unit == .usd ? "USD" : nil,
+                                     minFractionDigits: fraction.min, maxFractionDigits: fraction.max,
+                                     grouping: !whole, locale: locale)
     }
 
     /// Parse the wham/usage response body. Returns nil when the response has
@@ -52,22 +109,24 @@ public struct CodexPlanUsage: Equatable, Sendable {
               let limit = spend["individual_limit"] as? [String: Any]
         else { return nil }
 
-        // limit/used/remaining arrive as strings; be tolerant of numbers too.
-        func credits(_ key: String) -> Double? {
-            if let s = limit[key] as? String { return Double(s) }
-            if let n = limit[key] as? NSNumber { return n.doubleValue }
-            return nil
+        // limit/used/remaining arrive as strings; be tolerant of numbers too. "nan"/"inf" parse
+        // as Doubles, so finiteness is checked along with the size bound.
+        func amount(_ key: String) -> Double? {
+            let value: Double?
+            if let s = limit[key] as? String { value = Double(s) }
+            else if let n = limit[key] as? NSNumber { value = n.doubleValue }
+            else { value = nil }
+            guard let value, value.isFinite, abs(value) <= maxAmount else { return nil }
+            return value
         }
-        guard let limitCredits = credits("limit"),
-              let usedCredits = credits("used")
-        else { return nil }
+        guard let limitAmount = amount("limit"), let usedAmount = amount("used") else { return nil }
 
-        let remaining = credits("remaining") ?? max(0, limitCredits - usedCredits)
+        let remaining = amount("remaining") ?? max(0, limitAmount - usedAmount)
         let percent: Int
         if let p = limit["used_percent"] as? NSNumber {
             percent = clampPercent(Int(p.doubleValue.rounded()))
-        } else if limitCredits > 0 {
-            percent = clampPercent(Int((usedCredits / limitCredits * 100).rounded()))
+        } else if limitAmount > 0 {
+            percent = clampPercent(Int((usedAmount / limitAmount * 100).rounded()))
         } else {
             percent = 0
         }
@@ -78,12 +137,13 @@ public struct CodexPlanUsage: Equatable, Sendable {
         }
 
         return CodexPlanUsage(
-            limitCredits: limitCredits,
-            usedCredits: usedCredits,
-            remainingCredits: remaining,
+            limitAmount: limitAmount,
+            usedAmount: usedAmount,
+            remainingAmount: remaining,
             usedPercent: percent,
             resetsAt: resetsAt,
             reached: (spend["reached"] as? Bool) ?? false,
-            planType: (doc["plan_type"] as? String).flatMap { $0.isEmpty ? nil : $0 })
+            planType: (doc["plan_type"] as? String).flatMap { $0.isEmpty ? nil : $0 },
+            unit: CodexLimitUnit(json: limit["unit"]))
     }
 }

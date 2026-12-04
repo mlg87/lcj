@@ -71,18 +71,8 @@ public struct Spend: Equatable, Sendable {
     /// is scarce; the dropdown keeps exact amounts.
     public func formatted(_ minor: Int, locale: Locale = .autoupdatingCurrent, wholeUnits: Bool = false) -> String {
         let digits = wholeUnits ? 0 : max(0, exponent)
-        let f = currencyFormatters.get("\(locale.identifier)|\(currency)|\(digits)|\(wholeUnits)") {
-            let f = NumberFormatter()
-            f.locale = locale
-            f.numberStyle = .currency
-            f.currencyCode = currency
-            f.minimumFractionDigits = digits
-            f.maximumFractionDigits = digits
-            if wholeUnits { f.usesGroupingSeparator = false }
-            return f
-        }
-        let value = wholeUnits ? amount(minor).rounded() : amount(minor)
-        return f.string(from: NSNumber(value: value)) ?? "\(value)"
+        return formatLocalizedNumber(amount(minor), currencyCode: currency, minFractionDigits: digits,
+                                     maxFractionDigits: digits, grouping: !wholeUnits, locale: locale)
     }
 }
 
@@ -99,7 +89,33 @@ public struct WeekShare: Equatable, Sendable {
     }
 }
 
-private let currencyFormatters = FormatterCache<NumberFormatter>()
+private let numberFormatters = FormatterCache<NumberFormatter>()
+
+/// Localized amount: in `currencyCode` when set ("€6.10"), else a plain number ("4,300").
+/// Shared by Claude's spend budget and the Codex monthly limit so both read alike.
+/// With `maxFractionDigits` 0 the value is rounded half away from zero first, like
+/// `Double.rounded()`, instead of the formatter's half-even default ("$999.5" → "$1000").
+/// `grouping: false` drops thousands separators for the menu bar, where width is scarce.
+func formatLocalizedNumber(_ value: Double, currencyCode: String?, minFractionDigits: Int,
+                           maxFractionDigits: Int, grouping: Bool, locale: Locale) -> String {
+    let key = "\(locale.identifier)|\(currencyCode ?? "-")|\(minFractionDigits)|\(maxFractionDigits)|\(grouping)"
+    let f = numberFormatters.get(key) {
+        let f = NumberFormatter()
+        f.locale = locale
+        if let currencyCode {
+            f.numberStyle = .currency
+            f.currencyCode = currencyCode
+        } else {
+            f.numberStyle = .decimal
+        }
+        f.minimumFractionDigits = minFractionDigits
+        f.maximumFractionDigits = maxFractionDigits
+        f.usesGroupingSeparator = grouping
+        return f
+    }
+    let shown = maxFractionDigits == 0 ? value.rounded() : value
+    return f.string(from: NSNumber(value: shown)) ?? "\(shown)"
+}
 
 /// Usage buckets parsed from GET /api/organizations/{orgId}/usage.
 public struct UsageSnapshot: Equatable, Sendable {

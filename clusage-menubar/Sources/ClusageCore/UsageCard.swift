@@ -331,7 +331,7 @@ private func weekByProductBreakdown(_ shares: [WeekShare]) -> UsageBreakdown? {
     return UsageBreakdown(title: "This week by product", subtitle: "share of usage", rows: rows)
 }
 
-/// Monthly spend against the org budget, paced like the Codex monthly credits: where an even
+/// Monthly spend against the org budget, paced like the Codex monthly limit: where an even
 /// burn through the UTC month would be, and when the current rate runs out. The reset follows
 /// `Spend.nextReset`.
 private func spendMeter(_ spend: Spend, now: Date, calendar: Calendar, locale: Locale,
@@ -440,8 +440,8 @@ public func codexUsageCard(summary: CodexSummary?, scanFailed: Bool,
         }
     }
     if let plan {
-        blocks.append(.meter(creditsMeter(plan, now: now, calendar: calendar, locale: locale,
-                                           workingDays: workingDays)))
+        blocks.append(.meter(spendControlMeter(plan, now: now, calendar: calendar, locale: locale,
+                                               workingDays: workingDays)))
     } else if let summary, !hasWindows {
         blocks.append(.meter(budgetMeter(summary: summary, budget: budget, now: now,
                                          calendar: calendar, locale: locale)))
@@ -492,18 +492,29 @@ public func codexUsageCard(summary: CodexSummary?, scanFailed: Bool,
                      freshness: freshnessText(updatedAt, now: now), blocks: blocks)
 }
 
-/// ChatGPT spend control. Pace uses the exact credit ratio, not the rounded
-/// percent: 4,279 of 4,300 rounds to "100%" but still has hours of runway.
-private func creditsMeter(_ plan: CodexPlanUsage, now: Date, calendar: Calendar,
-                          locale: Locale, workingDays: WorkingDaysSettings) -> UsageMeter {
-    let exact = plan.limitCredits > 0 ? plan.usedCredits / plan.limitCredits * 100 : Double(plan.usedPercent)
+/// ChatGPT spend control, in credits or dollars. Pace uses the exact used/limit ratio, not
+/// the rounded percent: with credits, 4,279 of 4,300 rounds to "100%" but still has hours of
+/// runway. A dollar limit reads like Claude's "Monthly spend" meter (remaining, used of limit)
+/// so the two meters with that title look the same.
+private func spendControlMeter(_ plan: CodexPlanUsage, now: Date, calendar: Calendar,
+                               locale: Locale, workingDays: WorkingDaysSettings) -> UsageMeter {
+    let exact = plan.limitAmount > 0 ? plan.usedAmount / plan.limitAmount * 100 : Double(plan.usedPercent)
     let pace = monthlyPace(usedPercent: exact, resetsAt: plan.resetsAt, now: now,
                            periodCalendar: calendar, localCalendar: calendar, workingDays: workingDays)
-    let used = formatTokensLong(Int(plan.usedCredits.rounded()), locale: locale)
-    let limit = formatTokensLong(Int(plan.limitCredits.rounded()), locale: locale)
+    func amount(_ value: Double) -> String { plan.formatAmount(value, locale: locale) }
+    let title: String, subtitle: String, valueText: String
+    switch plan.unit {
+    case .usd:
+        title = "Monthly spend"
+        subtitle = "\(amount(max(0, plan.remainingAmount))) remaining"
+        valueText = "\(amount(plan.usedAmount)) of \(amount(plan.limitAmount))"
+    case .credits, .unrecognized:
+        title = plan.unit == .credits ? "Monthly credits" : "Monthly limit"
+        subtitle = "\(amount(plan.usedAmount)) / \(amount(plan.limitAmount))"
+        valueText = "\(plan.usedPercent)% used"
+    }
     return UsageMeter(
-        title: "Monthly credits", subtitle: "\(used) / \(limit)",
-        valueText: "\(plan.usedPercent)% used", fillPercent: plan.usedPercent,
+        title: title, subtitle: subtitle, valueText: valueText, fillPercent: plan.usedPercent,
         severity: plan.reached ? .critical : UsageSeverity(band(forPercent: plan.usedPercent)),
         paceMarkerPercent: pace?.expectedPercent,
         detail: resetSentence(plan.resetsAt, now: now, calendar: calendar, locale: locale),

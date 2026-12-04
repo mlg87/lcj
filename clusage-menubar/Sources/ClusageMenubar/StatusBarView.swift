@@ -474,7 +474,7 @@ final class StatusBarView: NSView {
         spend.formatted(minor, wholeUnits: true)
     }
 
-    /// Claude's usage-based budget in its currency; same cells as Codex credits.
+    /// Claude's usage-based budget in its currency; same cells as the Codex monthly limit.
     private func spendGridColumns() -> [GridColumn] {
         guard let spend = spendOnly else { return [] }
         return monthlyBudgetColumns(
@@ -533,15 +533,16 @@ final class StatusBarView: NSView {
     /// monthly reset date) only exists when ChatGPT reports a real limit.
     private func codexGridColumns() -> [GridColumn] {
         let c = codexDisplay()
-        // With a real credit limit, speak credits: the 1D/7D cells are API-equivalent
-        // dollar estimates, which sit oddly beside a credit budget and have no credit equivalent.
+        // With a real limit, show it in the limit's own unit (credits, or dollars when it is in
+        // USD). The 1D/7D cells are API-equivalent dollar estimates and have no equivalent in
+        // the limit's unit.
         if let plan = codexPlan {
             // `reset_at` is whatever ChatGPT sends (a workspace can reset on its billing day),
             // so keep the reset date unless it is a UTC calendar-month boundary.
             return monthlyBudgetColumns(
                 month: budgetMonthLabel(resetsAt: plan.resetsAt),
                 percent: plan.usedPercent, color: c.monthColor,
-                used: "\(Int(plan.usedCredits.rounded())) / \(Int(plan.limitCredits.rounded()))",
+                used: "\(plan.formatAmount(plan.usedAmount, whole: true)) / \(plan.formatAmount(plan.limitAmount, whole: true))",
                 reset: isMonthBoundaryReset(plan.resetsAt) ? nil : (c.monthReset ?? "–"))
         }
         return [
@@ -800,12 +801,15 @@ final class StatusBarView: NSView {
                     resetsAt: limits?.primaryResetsAt))
             } else if let plan = codexPlan {
                 // Monthly is the long window, so it takes the solid fill.
-                // Credits, not API-equivalent dollars: the limit is in credits, and no credit
-                // equivalent exists for the 7-day dollar estimate.
-                let used = formatTokens(Int(plan.usedCredits.rounded()))
+                // The limit's own unit (credits, or dollars when it is in USD), not the
+                // API-equivalent estimate. The 7-day dollar estimate has no equivalent in that
+                // unit.
+                let used = plan.unit == .credits
+                    ? "\(formatTokens(Int(plan.usedAmount.rounded()))) cr"
+                    : plan.formatAmount(plan.usedAmount, whole: true)
                 rows.append(CenterDashRow(
                     name: "GPT", week: plan.usedPercent, dashed: nil,
-                    valueText: "\(budgetMonthLabel(resetsAt: plan.resetsAt)) \(plan.usedPercent)% · \(used) cr",
+                    valueText: "\(budgetMonthLabel(resetsAt: plan.resetsAt)) \(plan.usedPercent)% · \(used)",
                     resetsAt: plan.resetsAt, resetApplies: !isMonthBoundaryReset(plan.resetsAt)))
             } else if let summary = codexSummary {
                 let month = budgetFillPercent(monthCost: summary.monthToDateCost, budget: codexBudget)
