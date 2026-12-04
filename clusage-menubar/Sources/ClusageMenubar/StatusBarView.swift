@@ -751,8 +751,9 @@ final class StatusBarView: NSView {
                 // The limit's own unit (credits, or dollars when it is in USD), not the
                 // API-equivalent estimate. The 7-day dollar estimate has no equivalent in that
                 // unit.
-                let used = plan.isUSD ? plan.formatAmount(plan.usedCredits, whole: true)
-                                      : "\(formatTokens(Int(plan.usedCredits.rounded()))) cr"
+                let used = plan.isUSD || plan.isUnrecognizedUnit
+                    ? plan.formatAmount(plan.usedCredits, whole: true)
+                    : "\(formatTokens(Int(plan.usedCredits.rounded()))) cr"
                 rows.append(CenterDashRow(
                     name: "GPT", week: plan.usedPercent, hour: nil,
                     valueText: "\(budgetMonthLabel(resetsAt: plan.resetsAt)) \(plan.usedPercent)% · \(used)",

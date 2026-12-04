@@ -1140,7 +1140,19 @@ func testCodexUsdLimit() {
     let creditUnit = CodexPlanUsage.parse(unitBody("credit"))
     expect(creditUnit != nil, "codex unit: \"credit\" parses")
     expect(creditUnit?.isUSD == false, "codex unit: \"credit\" means credits")
-    expect(CodexPlanUsage.parse(unitBody("eur")) == nil, "codex unit: an unknown unit is not shown as credits")
+    // Unknown unit: the limit is kept (gauge, pace, reached) and amounts show as plain numbers.
+    let eur = CodexPlanUsage.parse(unitBody("eur"))
+    expect(eur != nil && eur?.isUnrecognizedUnit == true && eur?.isUSD == false, "codex unit: an unknown unit is kept, unlabelled")
+    expectEqual(eur?.formatAmount(1234.5, locale: en), "1,234.5", "codex unit: unknown unit shows a plain number")
+    expectEqual(eur?.formatAmount(1234.5, locale: en, whole: true), "1235", "codex unit: unknown unit, whole")
+    let numeric = CodexPlanUsage.parse(Data(#"{"spend_control":{"reached":true,"individual_limit":{"unit":5,"limit":"10","used":"4","remaining":"6","used_percent":40,"reset_at":1788220801}}}"#.utf8))
+    expect(numeric?.isUnrecognizedUnit == true && numeric?.reached == true, "codex unit: a non-string unit is unknown, not credits, and reached survives")
+    let nullUnit = CodexPlanUsage.parse(Data(#"{"spend_control":{"reached":false,"individual_limit":{"unit":null,"limit":"10","used":"4","remaining":"6","used_percent":40,"reset_at":1788220801}}}"#.utf8))
+    expect(nullUnit != nil && nullUnit?.unit == nil && nullUnit?.isUnrecognizedUnit == false, "codex unit: null unit means credits")
+    let eurCard = meters(codexUsageCard(summary: nil, scanFailed: false, plan: eur, planFailureReason: nil, budget: 100,
+                                        updatedAt: now, now: now, calendar: cal, locale: en)).first
+    expectEqual(eurCard?.title, "Monthly limit", "codex unit: unknown unit title")
+    expectEqual(eurCard?.subtitle, "100 / 4,300", "codex unit: unknown unit subtitle is X / Y")
     let upper = CodexPlanUsage.parse(unitBody("USD"))
     expect(upper != nil, "codex unit: \"USD\" parses")
     expect(upper?.isUSD == true, "codex unit: unit match is case-insensitive")

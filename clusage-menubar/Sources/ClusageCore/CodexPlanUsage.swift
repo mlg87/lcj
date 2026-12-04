@@ -19,10 +19,12 @@
 ///
 /// The limit may also carry `"unit":"usd"` (seen with `source: group_based_spend_controls`),
 /// meaning the amounts are dollars; an absent unit or `"credit"` means credits. Any other
-/// unit makes parse return nil, as the Codex client does (see
+/// unit is kept but not labelled: the gauge, pace and reset do not depend on the unit, so
+/// the card shows the amounts as plain numbers ("X / Y"). The Codex client instead drops the
+/// whole limit for an unknown unit (see
 /// https://github.com/openai/codex/blob/986dc881/codex-rs/backend-client/src/client.rs,
 /// `map_individual_limit`; the `unit` field was added to the client schema in that commit,
-/// 2026-12-02).
+/// 2026-12-02); we keep the limit so a "limit reached" block is not hidden.
 
 import Foundation
 
@@ -39,8 +41,9 @@ public struct CodexPlanUsage: Equatable, Sendable {
     public let reached: Bool
     /// Top-level plan_type ("business", "plus", …), shown as the dropdown badge.
     public let planType: String?
-    /// `individual_limit.unit` as reported (`"usd"` or `"credit"`); nil when absent or empty,
-    /// which also means credits. The *Credits field names above say credits for historical
+    /// `individual_limit.unit` as reported (`"usd"`, `"credit"`, or another value we cannot
+    /// label); nil when absent or empty, which means credits. A non-string value is stored as
+    /// "unknown". The *Credits field names above say credits for historical
     /// reasons; the values are in this unit.
     public let unit: String?
 
@@ -60,9 +63,16 @@ public struct CodexPlanUsage: Equatable, Sendable {
     /// True when the limit is denominated in US dollars rather than credits.
     public var isUSD: Bool { unit?.lowercased() == "usd" }
 
+    /// A unit we cannot label (neither credits nor USD): amounts are shown as plain numbers.
+    public var isUnrecognizedUnit: Bool {
+        guard let u = unit?.lowercased() else { return false }
+        return u != "credit" && u != "usd"
+    }
+
     /// An amount in the limit's unit. Dollars: "$1.46" (exact); with `whole`, rounded to whole
     /// dollars (no cents, no grouping) for the menu bar. Credits: a whole number, grouped
-    /// unless `whole`. Non-finite values render as "–".
+    /// unless `whole`. An unrecognized unit shows a plain number (up to 2 decimals).
+    /// Non-finite values render as "–".
     public func formatAmount(_ value: Double, locale: Locale = .autoupdatingCurrent, whole: Bool = false) -> String {
         guard value.isFinite else { return "–" }
         if isUSD {
@@ -74,6 +84,15 @@ public struct CodexPlanUsage: Equatable, Sendable {
             f.maximumFractionDigits = whole ? 0 : 2
             if whole { f.usesGroupingSeparator = false }
             return f.string(from: NSNumber(value: whole ? value.rounded() : value)) ?? String(format: "$%.2f", value)
+        }
+        if isUnrecognizedUnit {
+            let f = NumberFormatter()
+            f.locale = locale
+            f.numberStyle = .decimal
+            f.minimumFractionDigits = 0
+            f.maximumFractionDigits = whole ? 0 : 2
+            if whole { f.usesGroupingSeparator = false }
+            return f.string(from: NSNumber(value: whole ? value.rounded() : value)) ?? "\(value)"
         }
         return whole ? "\(Int(value.rounded()))" : formatTokensLong(Int(value.rounded()), locale: locale)
     }
@@ -87,9 +106,13 @@ public struct CodexPlanUsage: Equatable, Sendable {
               let limit = spend["individual_limit"] as? [String: Any]
         else { return nil }
 
-        // Only "credit" (or absent) and "usd" are known; an unknown unit would be mislabelled.
-        if let unit = limit["unit"] as? String, !unit.isEmpty,
-           !["credit", "usd"].contains(unit.lowercased()) { return nil }
+        // A unit other than credit/usd is kept and shown unlabelled; a non-string, non-null
+        // value is recorded as "unknown" rather than silently read as credits.
+        let rawUnit: String? = {
+            guard let raw = limit["unit"], !(raw is NSNull) else { return nil }
+            guard let s = raw as? String else { return "unknown" }
+            return s.isEmpty ? nil : s
+        }()
 
         // limit/used/remaining arrive as strings; be tolerant of numbers too.
         func credits(_ key: String) -> Double? {
@@ -126,6 +149,6 @@ public struct CodexPlanUsage: Equatable, Sendable {
             resetsAt: resetsAt,
             reached: (spend["reached"] as? Bool) ?? false,
             planType: (doc["plan_type"] as? String).flatMap { $0.isEmpty ? nil : $0 },
-            unit: (limit["unit"] as? String).flatMap { $0.isEmpty ? nil : $0 })
+            unit: rawUnit)
     }
 }

@@ -450,7 +450,7 @@ private func creditsMeter(_ plan: CodexPlanUsage, now: Date, calendar: Calendar,
     let used = plan.formatAmount(plan.usedCredits, locale: locale)
     let limit = plan.formatAmount(plan.limitCredits, locale: locale)
     return UsageMeter(
-        title: plan.isUSD ? "Monthly spend" : "Monthly credits", subtitle: "\(used) / \(limit)",
+        title: plan.isUSD ? "Monthly spend" : plan.isUnrecognizedUnit ? "Monthly limit" : "Monthly credits", subtitle: "\(used) / \(limit)",
         valueText: "\(plan.usedPercent)% used", fillPercent: plan.usedPercent,
         severity: plan.reached ? .critical : UsageSeverity(band(forPercent: plan.usedPercent)),
         paceMarkerPercent: pace?.expectedPercent,

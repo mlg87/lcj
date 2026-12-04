@@ -224,7 +224,7 @@ in all three menu bar layouts. Orgs with 5-hour/weekly limits are unaffected.
   used and limit, in the budget's own currency).
 - **Codex** is shown in credits, when ChatGPT reports a monthly credit limit (the same
   limit as the **Monthly credits** meter above). Workspaces whose limit is set in dollars
-  (ChatGPT sends `"unit":"usd"`) show dollars instead, and the meter reads **Monthly spend**.
+  (ChatGPT sends `"unit":"usd"`) show dollars instead, and the meter reads **Monthly spend**. A unit the app does not recognize shows plain numbers (`X / Y`) under **Monthly limit**; the gauge, pace and reset still work.
 
 **Dropdown** — a **Monthly spend** meter (Codex: **Monthly credits**, or **Monthly spend**
 when the limit is in dollars) with used against the limit (`$9.42 of $1,000.00`), the amount
