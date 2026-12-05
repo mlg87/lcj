@@ -41,6 +41,19 @@ public struct UsageStatusText: Equatable, Sendable {
 }
 
 /// One limit: title line, bar with pace marker, reset line with pace verdict.
+/// Hover text for a meter's pace marker: where an even spread would be, then the
+/// meter's own pace verdict restated against the line. Reusing `status` keeps the
+/// tooltip from ever disagreeing with the text under the bar.
+public func paceTooltip(pacePercent: Double, status: UsageStatusText?) -> String {
+    let head = "At an even pace you'd be at \(Int(pacePercent.rounded()))% by now."
+    guard let text = status?.text else { return head }
+    if text == "On pace" { return head + " You're right on it." }
+    if text.hasSuffix("in reserve") { return head + " You're under that, with \(text)." }
+    if text.hasSuffix("in deficit") { return head + " You're past that, with \(text)." }
+    if text.hasPrefix("Runs out") { return head + " You're past that. \(text)." }
+    return head + " \(text)."   // "Limit reached"
+}
+
 public struct UsageMeter: Equatable, Sendable {
     public let title: String
     public let subtitle: String?
@@ -154,10 +167,35 @@ public enum UsageCardBlock: Equatable, Sendable {
     case breakdown(UsageBreakdown)
     case callout(UsageCallout)
     case note(String)
+    /// Toggle row for the card's stats area (cost tiles, daily chart, top models).
+    /// One per card, so a single click hides or shows all of them.
+    case sectionHeader(section: String, title: String, collapsed: Bool)
+}
+
+/// Stable id of the collapsible stats area (the usage meters, notes and callouts
+/// never collapse). Persisted via `sectionCollapseKey`, so renaming it resets
+/// the user's choice.
+public enum CardSection {
+    public static let stats = "stats"
+    public static let all = [stats]
+}
+
+extension UsageCardBlock {
+    /// The collapsible section a toggle row controls; nil for every other block.
+    public var sectionID: String? {
+        if case .sectionHeader(let id, _, _) = self { return id }
+        return nil
+    }
+}
+
+/// UserDefaults key for one provider's section state. Pure so the format is pinned by tests.
+public func sectionCollapseKey(provider: Provider, section: String) -> String {
+    "section_collapsed.\(provider.rawValue).\(section)"
 }
 
 public struct UsageCard: Equatable, Sendable {
-    public let provider: Provider
+    /// nil for a card that belongs to no provider (the Issues section): no glyph.
+    public let provider: Provider?
     public let title: String
     /// Plan name ("Business"), when a provider reports one.
     public let badge: String?
@@ -165,7 +203,7 @@ public struct UsageCard: Equatable, Sendable {
     public let freshness: String?
     public let blocks: [UsageCardBlock]
 
-    public init(provider: Provider, title: String, badge: String?, freshness: String?,
+    public init(provider: Provider?, title: String, badge: String?, freshness: String?,
                 blocks: [UsageCardBlock]) {
         self.provider = provider
         self.title = title
@@ -370,14 +408,26 @@ private func monthlyPace(usedPercent: Double, resetsAt: Date?, now: Date, period
 
 /// The Claude card. `failureReason` wins over `snapshot` (the fetcher never
 /// reports both); both nil means the first fetch hasn't landed yet.
+///
+/// The cost extras come from the local Claude Code logs, so they are independent of
+/// the usage fetch and also show for usage-based orgs, under the spend meter.
+/// `extrasEnabled` is false on a Mac with no Claude projects folder (no extras, no
+/// "waiting" note); `scanFailed` / `summary` / `pricing` mean what they do on the
+/// Codex card.
 public func claudeUsageCard(snapshot: UsageSnapshot?, failureReason: String?, updatedAt: Date?,
                             now: Date, calendar: Calendar = .current,
                             locale: Locale = .autoupdatingCurrent,
-                            workingDays: WorkingDaysSettings = .disabled) -> UsageCard {
+                            workingDays: WorkingDaysSettings = .disabled,
+                            extrasEnabled: Bool = false, summary: ClaudeSummary? = nil,
+                            scanFailed: Bool = false,
+                            pricing: PricingStatus = .ready,
+                            collapsed: Set<String> = []) -> UsageCard {
     var blocks: [UsageCardBlock] = []
-    if let failureReason {
-        let failure = claudeFailureText(failureReason)
-        blocks.append(.callout(UsageCallout(text: failure.title, detail: failure.detail, severity: .warning)))
+    if failureReason != nil {
+        // The cause and next step live in the Issues section (reported by the
+        // fetch lane, after a repeat for transient errors); the card only says
+        // there is nothing to show.
+        blocks.append(.note("Usage unavailable"))
     } else if let spend = snapshot?.spendOnly {
         // Usage-based org: no plan windows exist, so empty Session/Weekly tracks
         // would read as missing data. Show only the monthly budget.
@@ -405,6 +455,17 @@ public func claudeUsageCard(snapshot: UsageSnapshot?, failureReason: String?, up
     } else {
         blocks.append(.note("Waiting for first fetch…"))
     }
+    if extrasEnabled {
+        if scanFailed {
+            blocks.append(.callout(UsageCallout(text: "Cost estimates unavailable",
+                                                detail: "The Claude log scan failed", severity: .warning)))
+        } else if let summary {
+            blocks += costBlocks(summary, source: "Claude Code", pricing: pricing, now: now,
+                                 calendar: calendar, locale: locale, collapsed: collapsed)
+        } else {
+            blocks.append(.note("Waiting for first scan…"))
+        }
+    }
     return UsageCard(provider: .claude, title: "Claude", badge: nil,
                      freshness: freshnessText(updatedAt, now: now), blocks: blocks)
 }
@@ -414,12 +475,25 @@ public func claudeUsageCard(snapshot: UsageSnapshot?, failureReason: String?, up
 /// The Codex card, assembled from the three Codex lanes: the session-log scan
 /// (`summary` / `scanFailed`), the ChatGPT spend-control fetch (`plan` /
 /// `planFailureReason`) and the personal `budget` used when no limit exists.
+///
+/// `planFailureReason` does not change the card: a failed limit fetch leaves the
+/// credits meter out and the budget meter in (when prices are available; the
+/// budget is in dollars, so without a price book there is no meter), and the
+/// cause is reported through
+/// IssueCenter (see `codexLimitFailureText`). It stays in the signature so callers
+/// keep passing the whole lane state.
+///
+/// `pricing` says why dollar figures are missing when `summary` was aggregated
+/// without a price book: still loading, or the fetch failed with no cache.
+/// Token counts always show; a dollar figure is never invented.
 public func codexUsageCard(summary: CodexSummary?, scanFailed: Bool,
                            plan: CodexPlanUsage?, planFailureReason: String?,
                            budget: Double, updatedAt: Date?, now: Date,
                            calendar: Calendar = .current,
                            locale: Locale = .autoupdatingCurrent,
-                           workingDays: WorkingDaysSettings = .disabled) -> UsageCard {
+                           workingDays: WorkingDaysSettings = .disabled,
+                           pricing: PricingStatus = .ready,
+                           collapsed: Set<String> = []) -> UsageCard {
     var blocks: [UsageCardBlock] = []
     let limits = summary?.limitStatus
     let hasWindows = limits?.primaryUsedPercent != nil || limits?.secondaryUsedPercent != nil
@@ -442,18 +516,10 @@ public func codexUsageCard(summary: CodexSummary?, scanFailed: Bool,
     if let plan {
         blocks.append(.meter(spendControlMeter(plan, now: now, calendar: calendar, locale: locale,
                                                workingDays: workingDays)))
-    } else if let summary, !hasWindows {
+    } else if let summary, !hasWindows, summary.pricesAvailable {
+        // The budget is in dollars; without prices there is nothing to measure it with.
         blocks.append(.meter(budgetMeter(summary: summary, budget: budget, now: now,
                                          calendar: calendar, locale: locale)))
-    }
-
-    // Plan-lane failures that explain why there is no credits meter.
-    if plan == nil, let reason = planFailureReason {
-        switch reason {
-        case "no_token": blocks.append(.note("Sign in with the Codex CLI to show your monthly limit"))
-        case "http_401": blocks.append(.note("Codex sign-in expired — run codex once to refresh"))
-        default:         break   // no spend control on this plan, or transient — budget meter covers it
-        }
     }
 
     // Log-reported flags, unless the credits meter already says the same thing.
@@ -472,17 +538,8 @@ public func codexUsageCard(summary: CodexSummary?, scanFailed: Bool,
         blocks.append(.callout(UsageCallout(text: "Codex usage unavailable",
                                             detail: "The session-log scan failed", severity: .warning)))
     } else if let summary {
-        if summary.lastActivity != nil {
-            blocks.append(.stats(codexStats(summary)))
-            if summary.last30DaysCost > 0, !summary.daily.isEmpty {
-                blocks.append(.dailyChart(codexDailyChart(summary, calendar: calendar, locale: locale)))
-            }
-            if !summary.perModel.isEmpty {
-                blocks.append(.breakdown(codexModelBreakdown(summary.perModel)))
-            }
-        }
-        blocks.append(.note(codexActivityNote(summary, now: now)))
-        blocks.append(.note("Costs are API-equivalent estimates (standard tier)"))
+        blocks += costBlocks(summary, source: "Codex", pricing: pricing, now: now,
+                             calendar: calendar, locale: locale, collapsed: collapsed)
     } else {
         blocks.append(.note("Waiting for first scan…"))
     }
@@ -490,6 +547,49 @@ public func codexUsageCard(summary: CodexSummary?, scanFailed: Bool,
     let badge = (plan?.planType ?? limits?.planType).map { $0.capitalized }
     return UsageCard(provider: .codex, title: "Codex", badge: badge,
                      freshness: freshnessText(updatedAt, now: now), blocks: blocks)
+}
+
+// MARK: - Cost blocks (Codex and Claude)
+
+/// Everything the local-log scan adds to a provider card: cost tiles, the daily
+/// chart, top models, the activity line and the price/footnote notes. Both cards
+/// build it from the same summary shape so they cannot drift apart.
+///
+/// `pricing` says why dollar figures are missing when `summary` was aggregated
+/// without a price book. Token counts always show; a dollar figure is never invented.
+private func costBlocks(_ summary: CodexSummary, source: String, pricing: PricingStatus, now: Date,
+                        calendar: Calendar, locale: Locale, collapsed: Set<String>) -> [UsageCardBlock] {
+    var blocks: [UsageCardBlock] = []
+    // One toggle for the whole stats area, notes included: they describe the
+    // stats, so they hide with them. A card with no activity has no toggle and
+    // always shows its notes. Failures are never hidden: they live in the Issues section.
+    var isCollapsed = false
+    if summary.lastActivity != nil {
+        isCollapsed = collapsed.contains(CardSection.stats)
+        blocks.append(.sectionHeader(section: CardSection.stats, title: "Stats", collapsed: isCollapsed))
+        if !isCollapsed {
+            blocks.append(.stats(usageStats(summary)))
+            if summary.pricesAvailable, summary.last30DaysCost > 0, !summary.daily.isEmpty {
+                blocks.append(.dailyChart(usageDailyChart(summary, calendar: calendar, locale: locale)))
+            }
+            // Without prices every row would read "no price", which blames the models.
+            if summary.pricesAvailable, !summary.perModel.isEmpty {
+                blocks.append(.breakdown(usageModelBreakdown(summary.perModel)))
+            }
+        }
+    }
+    if isCollapsed { return blocks }
+    blocks.append(.note(activityNote(summary, source: source, now: now)))
+    if !summary.pricesAvailable {
+        blocks.append(.note(pricing == .unavailable ? "Pricing unavailable" : "Loading prices…"))
+    } else if summary.unpricedModelCount > 0 {
+        let n = summary.unpricedModelCount
+        blocks.append(.note(n == 1 ? "1 model has no known price" : "\(n) models have no known price"))
+    }
+    // The logs only exist on this Mac: usage from another machine is not counted.
+    blocks.append(.note("Estimated from \(source) logs on this Mac"))
+    blocks.append(.note("Costs are API-equivalent estimates (standard tier)"))
+    return blocks
 }
 
 /// ChatGPT spend control, in credits or dollars. Pace uses the exact used/limit ratio, not
@@ -548,7 +648,7 @@ private func budgetMeter(summary: CodexSummary, budget: Double, now: Date,
     }
     return UsageMeter(
         title: "Monthly budget", subtitle: "personal target",
-        valueText: "\(formatCost(spent)) of \(formatCost(budget))",
+        valueText: "\(formatCost(spent, lowerBound: summary.monthToDateHasUnpriced)) of \(formatCost(budget))",
         fillPercent: budgetFillPercent(monthCost: spent, budget: budget),
         severity: severity, paceMarkerPercent: pace?.expectedPercent,
         detail: resetSentence(reset, now: now, calendar: calendar, locale: locale),
@@ -561,17 +661,20 @@ private func budgetDollars(_ dollars: Double) -> String {
     dollars < 10 ? formatCost(dollars) : String(format: "$%.0f", dollars.rounded())
 }
 
-private func codexStats(_ s: CodexSummary) -> [UsageStat] {
+private func usageStats(_ s: CodexSummary) -> [UsageStat] {
     func tokens(_ n: Int) -> String { "\(formatTokens(n)) tokens" }
+    func cost(_ dollars: Double, _ unpriced: Bool) -> String {
+        s.pricesAvailable ? formatCost(dollars, lowerBound: unpriced) : "–"
+    }
     return [
-        UsageStat(label: "Today", value: formatCost(s.todayCost), detail: tokens(s.todayTotal)),
-        UsageStat(label: "7 days", value: formatCost(s.last7DaysCost), detail: tokens(s.last7DaysTotal)),
-        UsageStat(label: "30 days", value: formatCost(s.last30DaysCost), detail: tokens(s.last30DaysTotal)),
-        UsageStat(label: "This month", value: formatCost(s.monthToDateCost), detail: tokens(s.monthToDateTotal)),
+        UsageStat(label: "Today", value: cost(s.todayCost, s.todayHasUnpriced), detail: tokens(s.todayTotal)),
+        UsageStat(label: "7 days", value: cost(s.last7DaysCost, s.last7DaysHasUnpriced), detail: tokens(s.last7DaysTotal)),
+        UsageStat(label: "30 days", value: cost(s.last30DaysCost, s.last30DaysHasUnpriced), detail: tokens(s.last30DaysTotal)),
+        UsageStat(label: "This month", value: cost(s.monthToDateCost, s.monthToDateHasUnpriced), detail: tokens(s.monthToDateTotal)),
     ]
 }
 
-private func codexDailyChart(_ s: CodexSummary, calendar: Calendar, locale: Locale) -> UsageDailyChart {
+private func usageDailyChart(_ s: CodexSummary, calendar: Calendar, locale: Locale) -> UsageDailyChart {
     let values = s.daily.map(\.cost)
     let dayFmt = DateFormatter()
     dayFmt.locale = locale
@@ -584,7 +687,7 @@ private func codexDailyChart(_ s: CodexSummary, calendar: Calendar, locale: Loca
     let peakValue = peak.map { values[$0] } ?? 0
     let average = s.last30DaysCost / Double(max(1, values.count))
     return UsageDailyChart(
-        title: "Daily cost", subtitle: "last 30 days", trailing: "avg \(formatCost(average))/day",
+        title: "Daily cost", subtitle: "last 30 days", trailing: "avg \(formatCost(average, lowerBound: s.last30DaysHasUnpriced))/day",
         values: values, tooltips: tooltips,
         startLabel: s.daily.first.map { shortDayText($0.day, calendar: calendar, locale: locale) } ?? "",
         endLabel: "Today",
@@ -594,24 +697,29 @@ private func codexDailyChart(_ s: CodexSummary, calendar: Calendar, locale: Loca
 
 /// Top four models by 7-day cost; the tail folds into one "Other" row rather
 /// than growing the menu for every model a session ever touched.
-private func codexModelBreakdown(_ models: [CodexModelUsage]) -> UsageBreakdown {
-    var rows: [(name: String, cost: Double, tokens: Int)] = models.prefix(4).map {
+private func usageModelBreakdown(_ models: [CodexModelUsage]) -> UsageBreakdown {
+    var rows: [(name: String, cost: Double?, tokens: Int)] = models.prefix(4).map {
         ($0.model, $0.cost, $0.totalTokens)
     }
     let tail = models.dropFirst(4)
     if !tail.isEmpty {
-        rows.append(("Other (\(tail.count))", tail.reduce(0) { $0 + $1.cost },
+        // The folded row is a lower bound when any folded model has no price.
+        let priced = tail.compactMap(\.cost)
+        rows.append(("Other (\(tail.count))", priced.isEmpty ? nil : priced.reduce(0, +),
                      tail.reduce(0) { $0 + $1.totalTokens }))
     }
-    let maxCost = rows.map(\.cost).max() ?? 0
-    return UsageBreakdown(title: "Top models", subtitle: "last 7 days", rows: rows.map {
-        UsageBreakdownRow(name: $0.name, fraction: maxCost > 0 ? $0.cost / maxCost : 0,
-                          value: "\(formatCost($0.cost)) · \(formatTokens($0.tokens))")
+    let maxCost = rows.compactMap(\.cost).max() ?? 0
+    return UsageBreakdown(title: "Top models", subtitle: "last 7 days", rows: rows.map { row in
+        let fraction = row.cost.map { maxCost > 0 ? $0 / maxCost : 0 } ?? 0
+        // No price: show the tokens and say why there is no dollar figure.
+        let value = row.cost.map { "\(formatCost($0)) · \(formatTokens(row.tokens))" }
+            ?? "no price · \(formatTokens(row.tokens))"
+        return UsageBreakdownRow(name: row.name, fraction: fraction, value: value)
     })
 }
 
-private func codexActivityNote(_ s: CodexSummary, now: Date) -> String {
-    guard let last = s.lastActivity else { return "No Codex activity in the last 30 days" }
+private func activityNote(_ s: CodexSummary, source: String, now: Date) -> String {
+    guard let last = s.lastActivity else { return "No \(source) activity in the last 30 days" }
     let sessions: String
     switch s.sessionsToday {
     case 0:  sessions = "No sessions today"

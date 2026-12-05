@@ -79,15 +79,47 @@ One drawn card per visible provider, laid out the way dedicated usage trackers
   rate empties the limit before it resets. Pace stays hidden until 3% of the
   window has passed. Bars are blue until a limit needs attention: amber at
   70–89%, red at 90%+, always with an icon and words rather than colour alone.
-- **Codex extras** from local logs — cost tiles (today / 7 days / 30 days / this
-  month), a 30-day daily cost chart (today highlighted, hover a day for detail),
-  and the top models over 7 days. Costs are API-equivalent estimates.
+- **Cost extras** from local logs, on the Codex card and on the Claude card —
+  cost tiles (today / 7 days / 30 days / this month), a 30-day daily cost chart
+  (today highlighted, hover a day for detail), and the top models over 7 days.
+  Costs are API-equivalent estimates. See [Claude cost extras](#claude-cost-extras).
+  The tiles sit under a "Costs" sub-title, below the "Stats" header, which has a chevron (▾ / ▸): click it to hide or show
+  all three, and the notes under them, without closing the menu. The choice is
+  remembered per provider across restarts. The meters and the Issues section
+  never collapse.
 - **Menu bar key** — with Center Dash active, a one-line legend for the solid
   (weekly) and dashed (5-hour) marks.
 - **Open Claude Usage / Open Codex Usage** open each provider's own usage page.
 - **Settings** holds every preference (refresh interval, layout, providers, Codex
   column, session cookie, Launch at Login) one level down, so the top level is
   usage and actions.
+
+### Problems and warnings
+
+Every data source (the claude.ai usage fetch, the Codex limit fetch, the Codex and
+Claude log scans and the price download) reports its failures to one place. While any
+problem is active:
+
+- **Menu bar badge** — a small mark at the right edge of the item in all three
+  layouts: a yellow triangle for a warning, a red circle for an error (the worst
+  active problem decides which). No problems, no badge.
+- **Issues section** — at the top of the dropdown, one line per problem with what
+  to do about it and how long it has been going on. It cannot be collapsed or hidden.
+- **Warning** means degraded but still showing last-good data or estimates (a
+  failed Codex limit fetch falls back to your personal budget when prices are
+  available; prices more than 3
+  days old). **Error** means nothing usable to show (claude.ai rejected the
+  cookie, Codex sign-in expired, no prices at all).
+- **Two failures in a row** — network errors, timeouts and server (5xx) errors
+  raise a problem only on the second consecutive failed refresh, so one dropped
+  request after sleep does not light the badge. Failures you have to act on
+  (rejected cookie, missing token, an unrecognised response) show at once. A
+  successful refresh clears the problem.
+- **Prices** — cached prices are used silently for up to 3 days if the download
+  keeps failing; after that a warning appears. With no cache and a failed
+  download, "Pricing unavailable" is an error and cost figures show token counts only.
+
+A plan without a monthly spend control (Codex) is not a problem and raises nothing.
 
 ---
 
@@ -136,14 +168,33 @@ and no session-log scan — and is refreshed the moment you turn it back on.
 Codex business/credit plans never expose 5h/weekly percent windows or a credit
 balance to the client (`rate_limits.primary/secondary` and `credits.balance` are
 null in every session log), so cost-from-tokens is the honest usage signal.
-Each turn's `last_token_usage` (the per-turn delta) is priced at OpenAI's
-**standard API tier** (`Sources/ClusageCore/CodexPricing.swift`, rates from
-developers.openai.com/api/docs/pricing, checked 2026-09-11): uncached input at the
-input rate, cached input at the cached rate, output at the output rate. Model
-attribution comes from each session's `turn_context` lines (falling back to
-`session_meta.base_instructions.provenance.model` for ambient Codex Desktop
-sessions); unknown models use the mid-tier rate. Treat the numbers as
-API-equivalent estimates, not a bill — credit-plan internal rates may differ.
+Each turn's `last_token_usage` (the per-turn delta) is priced at the **standard
+API tier** using live prices from [LiteLLM](https://github.com/BerriAI/litellm)'s
+`model_prices_and_context_window.json`: uncached input at the input rate, cached
+input at the cache-read rate, output at the output rate, and a request whose
+input is over a model's long-context threshold (for example 272K tokens) at that
+tier's rates. Model attribution comes from each session's `turn_context` lines
+(falling back to `session_meta.base_instructions.provenance.model` for ambient
+Codex Desktop sessions). Treat the numbers as API-equivalent estimates, not a
+bill — credit-plan internal rates may differ.
+
+Prices are fetched at launch, filtered to OpenAI and Anthropic standard-tier chat
+models (about 100 KB), and cached in
+`~/Library/Application Support/Clusage/litellm-prices-v1.json`. The cache is used
+for 24 hours before the next request (at most one successful download per 24
+hours; a failed download is retried at most hourly); a `304 Not Modified` just
+renews it, and a failed or unreadable download never replaces a good cache. There
+is no built-in price table and no default rate: a model is matched by exact name
+or exact name plus a date suffix (`-YYYY-MM-DD` or `-YYYYMMDD`), otherwise it has
+no price. Only models with mode `chat` or `responses` are kept:
+
+- A model with no price is shown with its tokens but no cost, is left out of
+  dollar totals, and any total that leaves one out reads as a lower bound
+  (`≥$1.05`) with a note "N models have no known price".
+- Before the first download finishes the card says "Loading prices…". If the
+  download fails and there is no cache it says "Pricing unavailable". Token
+  counts show either way, and the menu bar falls back to tokens for the `1D` /
+  `7D` cells.
 
 The scanner covers a 32-day window and keeps a per-file `(mtime, size)` parse
 cache in `~/Library/Application Support/Clusage/`, so only the first-ever scan
@@ -331,6 +382,47 @@ endpoint** and may change or disappear without notice. Clusage degrades graceful
 (shows "–" bars) whenever it becomes unavailable. Usage-based orgs get a `spend`
 object (monthly budget) in place of the 5-hour/weekly buckets. Use is at your own discretion.
 
+**Hosts contacted.**
+`claude.ai` (usage), `chatgpt.com` (Codex monthly limit, only when Codex is installed
+and visible) and `raw.githubusercontent.com` (one `GET` of LiteLLM's public price file,
+at most one successful download per 24 hours and a failed download retried at most
+hourly, only while Codex or Claude cost extras are shown; it carries no cookie, token
+or other user data). The Sparkle update feed is a separate, existing request.
+Everything else (session logs, costs) is computed locally.
+
+---
+
+## Claude cost extras
+
+When Claude Code has written logs on this Mac (a `projects` folder under the Claude
+home, see below) and **Claude** is shown in the menu bar, the Claude card gains the
+same cost tiles, 30-day daily chart and top-models list as the Codex card. They also
+appear on usage-based orgs, beneath the real monthly spend meter. They are estimates
+from this Mac's logs only (the card footnote says "Estimated from Claude Code logs on
+this Mac"): usage from the Claude apps, claude.ai or other computers is not counted,
+so they will not match your bill or the spend meter.
+
+- **Where:** `$CLUSAGE_CLAUDE_HOME/projects`, else `$CLAUDE_CONFIG_DIR/projects`,
+  else `~/.claude/projects`; every `.jsonl` below it, including subagent (sidechain)
+  logs, which are billed.
+- **What is counted:** any log line that carries `message.usage` and a timestamp, not
+  only assistant messages (input, output,
+  cache-read and cache-creation tokens), timestamped by the line's `timestamp` and
+  attributed by `message.model`. Claude Code writes one message on several lines, so
+  lines are merged by message id + request id (the copy with the most output tokens
+  wins) before summing; a message repeated in two files is counted once.
+- **Pricing:** the same LiteLLM price book as Codex. Cache reads bill at the
+  cache-read rate and are added to the input when judging a model's long-context
+  tier; cache writes bill at the 5-minute rate (`ephemeral_5m_input_tokens`) or the
+  1-hour rate (`ephemeral_1h_input_tokens`), and a log that only gives the flat
+  `cache_creation_input_tokens` total is priced at the 5-minute rate. A model with
+  no price is handled exactly as for Codex (no cost, lower-bound totals, a note).
+- **Token counts** include cache reads and writes, so they are larger than the
+  "input + output" figure on claude.ai.
+- **Scanning:** a 32-day window, with a per-file `(mtime, size)` cache in
+  `~/Library/Application Support/Clusage/` so only changed files are re-read.
+  A failed scan raises a problem in the Issues section.
+
 ---
 
 ## Dev commands
@@ -354,6 +446,8 @@ make dmg      # app + ./create_dmg.sh — DMG in clusage-menubar/
 | `SKIP_DMG_LAYOUT` | *(unset)* | Set to any value to skip the Finder AppleScript icon-layout step (used on headless CI). |
 | `CLUSAGE_COOKIE` | *(unset)* | Overrides the stored session cookie at runtime (tests/CI). |
 | `CLUSAGE_CODEX_HOME` | `~/.codex` | Codex home to scan (`sessions/`, `archived_sessions/`, `auth.json`); point at a fixture tree for tests. |
+| `CLUSAGE_CLAUDE_HOME` | *(unset)* | Claude home to scan (`projects/`); overrides `CLAUDE_CONFIG_DIR`. Point at a fixture tree for tests. |
+| `CLAUDE_CONFIG_DIR` | `~/.claude` | Claude Code's own config-directory override; its `projects/` folder is scanned for the Claude cost extras. Only the logs on this Mac are counted. |
 | `CLUSAGE_CHATGPT_TOKEN` | *(unset)* | Overrides the Bearer token read from `~/.codex/auth.json` for the monthly-limit fetch (tests/CI). |
 | `CLUSAGE_USAGE_FIXTURE` | *(unset)* | Path to a saved usage response body that is parsed instead of calling claude.ai, re-read on every refresh (draw a plan shape your account does not have). |
 

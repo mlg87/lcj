@@ -399,46 +399,257 @@ func testAggregateCodexUsage() {
     expect(empty.lastActivity == nil, "codex agg: empty input → nil lastActivity")
 }
 
+/// Small hand-written stand-in for LiteLLM's model_prices_and_context_window.json.
+/// It carries the shapes the filter must keep (standard rates, `_above_<N>k_tokens`
+/// tiers, the 1-hour cache-write rate) and the ones it must drop (other providers,
+/// slash-prefixed hosted copies, non-chat modes, batch/flex/priority variants).
+let litellmFixture = """
+{
+  "sample_spec": {"max_tokens": "LEGACY", "input_cost_per_token": 0.0},
+  "gpt-5.6-luna": {"litellm_provider": "openai", "mode": "chat",
+    "input_cost_per_token": 2e-7, "output_cost_per_token": 1.2e-6, "cache_read_input_token_cost": 2e-8,
+    "input_cost_per_token_batches": 1e-7, "output_cost_per_token_batches": 6e-7},
+  "gpt-5.6-sol": {"litellm_provider": "openai", "mode": "responses",
+    "input_cost_per_token": 5e-6, "output_cost_per_token": 3e-5, "cache_read_input_token_cost": 5e-7,
+    "input_cost_per_token_above_272k_tokens": 1e-5, "output_cost_per_token_above_272k_tokens": 4.5e-5,
+    "cache_read_input_token_cost_above_272k_tokens": 1e-6,
+    "input_cost_per_token_priority": 1e-5, "output_cost_per_token_flex": 1.5e-5,
+    "input_cost_per_token_above_272k_tokens_priority": 2e-5},
+  "gpt-5.4": {"litellm_provider": "openai", "mode": "chat",
+    "input_cost_per_token": 2.5e-6, "output_cost_per_token": 1.5e-5, "cache_read_input_token_cost": 2.5e-7},
+  "gpt-5.4-mini": {"litellm_provider": "openai", "mode": "chat",
+    "input_cost_per_token": 7.5e-7, "output_cost_per_token": 4.5e-6, "cache_read_input_token_cost": 7.5e-8},
+  "claude-sonnet-x": {"litellm_provider": "anthropic", "mode": "chat",
+    "input_cost_per_token": 3e-6, "output_cost_per_token": 1.5e-5, "cache_read_input_token_cost": 3e-7,
+    "cache_creation_input_token_cost": 3.75e-6, "cache_creation_input_token_cost_above_1hr": 6e-6,
+    "input_cost_per_token_above_200k_tokens": 6e-6, "output_cost_per_token_above_200k_tokens": 2.25e-5,
+    "cache_creation_input_token_cost_above_1hr_above_200k_tokens": 1.2e-5,
+    "cache_creation_input_token_cost_above_12hr": 9e-6, "input_cost_per_token_ultrafast": 1e-5,
+    "input_cost_per_token_decisions": 1e-5},
+  "azure/gpt-5.6-luna": {"litellm_provider": "openai", "mode": "chat",
+    "input_cost_per_token": 9e-7, "output_cost_per_token": 9e-6},
+  "gpt-image-1": {"litellm_provider": "openai", "mode": "image_generation",
+    "input_cost_per_token": 5e-6, "output_cost_per_token": 4e-5},
+  "gemini-2.5-pro": {"litellm_provider": "gemini", "mode": "chat",
+    "input_cost_per_token": 1e-6, "output_cost_per_token": 1e-5},
+  "gpt-no-output": {"litellm_provider": "openai", "mode": "chat", "input_cost_per_token": 1e-6}
+}
+"""
+
+let priceFixtureDate = Date(timeIntervalSince1970: 1_790_000_000)
+
+func fixturePriceBook() -> PriceBook {
+    PriceBook.filter(litellmJSON: Data(litellmFixture.utf8), fetchedAt: priceFixtureDate, etag: "\"abc\"")!
+}
+
+func testPriceBookFilter() {
+    let book = fixturePriceBook()
+    expectEqual(Set(book.models.keys),
+                ["gpt-5.6-luna", "gpt-5.6-sol", "gpt-5.4", "gpt-5.4-mini", "claude-sonnet-x"],
+                "price filter: only openai/anthropic bare-key chat/responses models with input+output rates")
+    expectEqual(book.etag, "\"abc\"", "price filter: etag carried through")
+    expectEqual(book.fetchedAt, priceFixtureDate, "price filter: fetchedAt carried through")
+
+    let luna = book.models["gpt-5.6-luna"]!
+    expectEqual(luna.input, 2e-7, "price filter: input rate")
+    expectEqual(luna.output, 1.2e-6, "price filter: output rate")
+    expectEqual(luna.cacheRead, 2e-8, "price filter: cache read rate")
+    expect(luna.cacheWrite5m == nil && luna.cacheWrite1h == nil, "price filter: absent cache-write rates stay nil")
+    expect(luna.tiers.isEmpty, "price filter: batch variants are not tiers")
+
+    let sol = book.models["gpt-5.6-sol"]!
+    expectEqual(sol.tiers.count, 1, "price filter: one tier for the 272k variants; priority variants dropped")
+    expectEqual(sol.tiers.first?.aboveTokens, 272_000, "price filter: _above_272k_tokens → 272,000")
+    expectEqual(sol.tiers.first?.input, 1e-5, "price filter: tier input rate")
+    expectEqual(sol.tiers.first?.output, 4.5e-5, "price filter: tier output rate")
+    expectEqual(sol.tiers.first?.cacheRead, 1e-6, "price filter: tier cache read rate")
+
+    let claude = book.models["claude-sonnet-x"]!
+    expectEqual(claude.cacheWrite5m, 3.75e-6, "price filter: 5-minute cache-write rate")
+    expectEqual(claude.cacheWrite1h, 6e-6, "price filter: _above_1hr is the 1-hour cache-write rate")
+    expectEqual(claude.tiers.count, 1, "price filter: _above_1hr_above_200k, _above_12hr, ultrafast, decisions are dropped")
+    expectEqual(claude.tiers.first?.aboveTokens, 200_000, "price filter: 200k tier threshold")
+    expect(claude.tiers.first?.cacheWrite5m == nil, "price filter: a tier keeps only the rates the file gives it")
+
+    // Fail closed: nothing usable must never become a cache.
+    func filtered(_ s: String) -> PriceBook? {
+        PriceBook.filter(litellmJSON: Data(s.utf8), fetchedAt: priceFixtureDate, etag: nil)
+    }
+    expect(filtered("") == nil, "price filter: empty body → nil")
+    expect(filtered("not json") == nil, "price filter: malformed → nil")
+    expect(filtered(String(litellmFixture.dropLast(40))) == nil, "price filter: truncated file → nil")
+    expect(filtered("[1,2,3]") == nil, "price filter: non-object root → nil")
+    expect(filtered("{}") == nil, "price filter: empty object → nil")
+    expect(filtered("{\"gemini\": {\"litellm_provider\": \"gemini\", \"mode\": \"chat\", \"input_cost_per_token\": 1, \"output_cost_per_token\": 1}}") == nil,
+           "price filter: zero qualifying entries → nil")
+}
+
+func testPriceBookCodableAndFreshness() {
+    let book = fixturePriceBook()
+    let data = try! JSONEncoder().encode(book)
+    expectEqual(try? JSONDecoder().decode(PriceBook.self, from: data), book, "price book: Codable round trip")
+    expect((try? JSONDecoder().decode(PriceBook.self, from: Data("{\"models\": 3}".utf8))) == nil,
+           "price book: an older or corrupt cache shape fails to decode")
+
+    let t = priceFixtureDate
+    expect(book.isFresh(now: t.addingTimeInterval(23 * 3600)), "price book: under 24h is fresh")
+    expect(!book.isFresh(now: t.addingTimeInterval(25 * 3600)), "price book: over 24h is stale")
+    expect(book.isFresh(now: t.addingTimeInterval(-3600)), "price book: a fetchedAt in the future counts as fresh, not stale")
+    expect(!book.isFresh(now: t.addingTimeInterval(PriceBook.maxAge)), "price book: exactly 24h old is stale")
+    expect(book.isFresh(now: t.addingTimeInterval(PriceBook.maxAge - 1)), "price book: 1s under 24h is fresh")
+
+    let later = t.addingTimeInterval(30 * 3600)
+    let touched = book.touched(at: later)
+    expectEqual(touched.etag, book.etag, "touched: etag kept")
+    expectEqual(touched.models, book.models, "touched: models kept")
+    expect(touched.isFresh(now: later), "touched: stamped as fresh at the new time")
+}
+
+func testPriceBookRateRejection() {
+    func book(_ fields: String) -> PriceBook? {
+        let json = "{\"m\": {\"litellm_provider\": \"openai\", \"mode\": \"chat\", \(fields)}}"
+        return PriceBook.filter(litellmJSON: Data(json.utf8), fetchedAt: priceFixtureDate, etag: nil)
+    }
+    expect(book("\"input_cost_per_token\": 1e-6, \"output_cost_per_token\": 2e-6") != nil, "rate: valid entry is kept")
+    expect(book("\"input_cost_per_token\": -1e-6, \"output_cost_per_token\": 2e-6") == nil, "rate: negative input rate drops the model")
+    expect(book("\"input_cost_per_token\": \"1e-6\", \"output_cost_per_token\": 2e-6") == nil, "rate: string rate drops the model")
+    expect(book("\"input_cost_per_token\": true, \"output_cost_per_token\": 2e-6") == nil,
+           "rate: JSON true is not a rate of 1 dollar per token")
+    expect(book("\"input_cost_per_token\": 1e-6, \"output_cost_per_token\": false") == nil, "rate: JSON false is not a rate")
+    let kept = book("\"input_cost_per_token\": 1e-6, \"output_cost_per_token\": 2e-6, \"cache_read_input_token_cost\": -3e-7")
+    expect(kept != nil && kept?.models["m"]?.cacheRead == nil, "rate: a negative cache-read rate is nil, the model is kept")
+    expectEqual(kept?.models["m"]?.input, 1e-6, "rate: the other rates survive")
+}
+
+func testPriceBookDateSuffixMatching() {
+    let m = ModelPrice(input: 1e-6, output: 2e-6)
+    let book = PriceBook(fetchedAt: priceFixtureDate, etag: nil,
+                         models: ["gpt-5": m, "claude-opus-4": ModelPrice(input: 5e-6, output: 2.5e-5)])
+    expectEqual(book.price(forModel: "gpt-5"), m, "match: exact key")
+    expect(book.price(forModel: "gpt-5.9-foo") == nil, "match: an unlisted sibling does not resolve to a shorter key")
+    expect(book.price(forModel: "gpt-5-mini") == nil, "match: a non-date suffix does not match")
+    expect(book.price(forModel: "claude-opus-4-5") == nil, "match: claude-opus-4-5 is not claude-opus-4")
+    expectEqual(book.price(forModel: "gpt-5-2026-08-01"), m, "match: -YYYY-MM-DD suffix")
+    expectEqual(book.price(forModel: "claude-opus-4-20260801")?.input, 5e-6, "match: -YYYYMMDD suffix")
+    expect(book.price(forModel: "gpt-5-2026-08") == nil, "match: partial date does not match")
+    expect(book.price(forModel: "gpt-5-2026-08-01x") == nil, "match: trailing text after the date does not match")
+    expect(book.price(forModel: "gpt-5-2026080") == nil, "match: 7-digit suffix does not match")
+    expect(book.price(forModel: "gpt-5@20260801") == nil, "match: @ suffix is not accepted")
+}
+
+func testRequestCostPicksHighestTier() {
+    let price = ModelPrice(input: 1e-6, output: 0, tiers: [
+        PriceTier(aboveTokens: 200_000, input: 2e-6),
+        PriceTier(aboveTokens: 500_000, input: 4e-6),
+    ])
+    func cost(_ input: Int) -> Double {
+        requestCost(price, input: input, cachedInput: 0, output: 0, cacheWrite5m: 0, cacheWrite1h: 0)
+    }
+    expect(abs(cost(100_000) - 0.1) < 1e-9, "tiers: under both thresholds uses the base rate")
+    expect(abs(cost(300_000) - 0.6) < 1e-9, "tiers: past the first threshold uses the first tier")
+    expect(abs(cost(600_000) - 2.4) < 1e-9, "tiers: past both thresholds uses the highest passed one")
+}
+
 func testCodexPricing() {
     let (cal, now) = codexTestCalendar()
+    let book = fixturePriceBook()
 
-    // Assert the RESOLUTION contract against the table, not against literal
-    // prices: re-pinning constants here would break the suite on every
-    // legitimate price update without testing any behaviour.
-    expectEqual(codexPricing(forModel: "gpt-5.6-luna"), codexPricingTable["gpt-5.6-luna"]!,
-                "codex pricing: exact table hit")
-    expectEqual(codexPricing(forModel: "gpt-5.6-luna-2026-09-01"), codexPricingTable["gpt-5.6-luna"]!,
-                "codex pricing: prefix match on dated variant")
-    expectEqual(codexPricing(forModel: "codex-auto-review"), codexFallbackPricing, "codex pricing: unknown model → fallback")
-    expectEqual(codexPricing(forModel: nil), codexFallbackPricing, "codex pricing: nil model → fallback")
+    // Resolution contract: exact key, then longest key plus a date suffix, otherwise
+    // nil. There is no default rate; it would silently mis-price a model nobody has priced.
+    expectEqual(book.price(forModel: "gpt-5.6-luna"), book.models["gpt-5.6-luna"], "pricing: exact hit")
+    expectEqual(book.price(forModel: "gpt-5.6-luna-2026-09-01"), book.models["gpt-5.6-luna"],
+                "pricing: key plus a date suffix")
+    expect(book.price(forModel: "codex-auto-review") == nil, "pricing: unknown model → nil")
+    expect(book.price(forModel: nil) == nil, "pricing: nil model → nil")
+    expect(book.price(forModel: "") == nil, "pricing: empty model → nil")
+    // "gpt-5.4-mini-…" prefixes both "gpt-5.4-mini" and "gpt-5.4"; Dictionary
+    // order is randomized per process, so only longest-match-wins is stable.
+    expectEqual(book.price(forModel: "gpt-5.4-mini-2026-08-01"), book.models["gpt-5.4-mini"],
+                "pricing: ambiguous prefix resolves to the longest match")
+    expectEqual(book.price(forModel: "gpt-5.4-2026-08-01"), book.models["gpt-5.4"],
+                "pricing: shorter prefix still resolves when it is the longest match")
 
-    // Ambiguous prefix: this name matches BOTH "gpt-5.4-mini" and "gpt-5.4".
-    // Dictionary iteration order is randomized per process, so a first-match
-    // scan returned either one depending on the launch (a 3.3x price swing);
-    // longest-match-wins is deterministic by construction.
-    expectEqual(codexPricing(forModel: "gpt-5.4-mini-2026-08-01"), codexPricingTable["gpt-5.4-mini"]!,
-                "codex pricing: ambiguous prefix resolves to the longest match")
-    expectEqual(codexPricing(forModel: "gpt-5.4-2026-08-01"), codexPricingTable["gpt-5.4"]!,
-                "codex pricing: shorter prefix still resolves when it is the longest match")
+    // requestCost: input includes the cached portion.
+    let luna = book.models["gpt-5.6-luna"]!
+    expect(abs(requestCost(luna, input: 2_000_000, cachedInput: 1_000_000, output: 1_000_000,
+                           cacheWrite5m: 0, cacheWrite1h: 0) - 1.42) < 1e-9,
+           "request cost: luna uncached/cached/output split")
+    let sol = book.models["gpt-5.6-sol"]!
+    expect(abs(requestCost(sol, input: 200_000, cachedInput: 0, output: 100_000,
+                           cacheWrite5m: 0, cacheWrite1h: 0) - 4.0) < 1e-9,
+           "request cost: sol base rates (0.2M×$5 + 0.1M×$30)")
+    // Exactly at the threshold is not above it; one token past reprices the whole request.
+    expect(abs(requestCost(sol, input: 272_000, cachedInput: 0, output: 0,
+                           cacheWrite5m: 0, cacheWrite1h: 0) - 1.36) < 1e-9,
+           "request cost: input equal to the tier threshold stays at the base rate")
+    expect(abs(requestCost(sol, input: 300_000, cachedInput: 100_000, output: 10_000,
+                           cacheWrite5m: 0, cacheWrite1h: 0) - (200_000 * 1e-5 + 100_000 * 1e-6 + 10_000 * 4.5e-5)) < 1e-9,
+           "request cost: above the threshold the tier rates replace the base rates")
+    // A model with no cache-read rate bills cached tokens as ordinary input.
+    let claude = book.models["claude-sonnet-x"]!
+    expect(abs(requestCost(claude, input: 1_000, cachedInput: 0, output: 1_000,
+                           cacheWrite5m: 1_000_000, cacheWrite1h: 1_000_000) - (0.003 + 0.015 + 3.75 + 6.0)) < 1e-9,
+           "request cost: 5-minute and 1-hour cache writes use their own rates")
+    // Tier lacks cacheWrite rates → the base cache-write rate applies, not zero.
+    expect(abs(requestCost(claude, input: 250_000, cachedInput: 0, output: 0,
+                           cacheWrite5m: 1_000, cacheWrite1h: 0) - (250_000 * 6e-6 + 1_000 * 3.75e-6)) < 1e-9,
+           "request cost: a tier without a cache-write rate falls back to the base one")
+    let noCacheRates = ModelPrice(input: 1e-6, output: 2e-6)
+    expect(abs(requestCost(noCacheRates, input: 1_000_000, cachedInput: 1_000_000, output: 0,
+                           cacheWrite5m: 1_000_000, cacheWrite1h: 1_000_000) - 3.0) < 1e-9,
+           "request cost: absent cache rates fall back to the input rate")
 
-    // 1M uncached input + 1M cached + 1M output on luna: 0.20 + 0.02 + 1.20 = 1.42
+    // Turn cost (Codex): component-less totals are priced at the input rate.
     let lunaTurn = CodexTurn(timestamp: now, inputTokens: 2_000_000, cachedInputTokens: 1_000_000,
                              outputTokens: 1_000_000, totalTokens: 3_000_000, model: "gpt-5.6-luna")
-    expect(abs(costOfCodexTurn(lunaTurn) - 1.42) < 0.0001, "codex cost: luna uncached/cached/output split")
-
-    let solTurn = CodexTurn(timestamp: now, inputTokens: 500_000, cachedInputTokens: 0,
-                            outputTokens: 100_000, totalTokens: 600_000, model: "gpt-5.6-sol")
-    expect(abs(costOfCodexTurn(solTurn) - 4.0) < 0.0001, "codex cost: sol (0.5M×$4 + 0.1M×$20 = $4)")
-
+    expect(abs((costOfCodexTurn(lunaTurn, priceBook: book) ?? -1) - 1.42) < 1e-9, "codex cost: luna turn")
     let degenTurn = CodexTurn(timestamp: now, inputTokens: 0, cachedInputTokens: 0,
                               outputTokens: 0, totalTokens: 1_000_000, model: "gpt-5.6-luna")
-    expect(abs(costOfCodexTurn(degenTurn) - 0.20) < 0.0001,
+    expect(abs((costOfCodexTurn(degenTurn, priceBook: book) ?? -1) - 0.20) < 1e-9,
            "codex cost: component-less total priced at input rate (ambient sessions)")
+    let mystery = CodexTurn(timestamp: now, inputTokens: 10, cachedInputTokens: 0,
+                            outputTokens: 10, totalTokens: 20, model: "codex-auto-review")
+    expect(costOfCodexTurn(mystery, priceBook: book) == nil, "codex cost: unknown model has no cost")
+    expect(costOfCodexTurn(lunaTurn, priceBook: nil) == nil, "codex cost: no price book has no cost")
 
-    let costSummary = aggregateCodexUsage(turnsBySession: ["s.jsonl": [lunaTurn, solTurn]], now: now, calendar: cal)
-    expect(abs(costSummary.todayCost - 5.42) < 0.0001, "codex cost: aggregate today cost sums turns")
-    expectEqual(costSummary.perModel.count, 2, "codex cost: per-model breakdown has both models")
-    expectEqual(costSummary.perModel.first?.model, "gpt-5.6-sol", "codex cost: per-model sorted by cost desc")
+    // Aggregation.
+    let solTurn = CodexTurn(timestamp: now, inputTokens: 200_000, cachedInputTokens: 0,
+                            outputTokens: 100_000, totalTokens: 300_000, model: "gpt-5.6-sol")
+    let priced = aggregateCodexUsage(turnsBySession: ["s.jsonl": [lunaTurn, solTurn]],
+                                     priceBook: book, now: now, calendar: cal)
+    expect(priced.pricesAvailable, "codex agg: pricesAvailable with a book")
+    expect(abs(priced.todayCost - 5.42) < 1e-9, "codex agg: today cost sums priced turns")
+    expectEqual(priced.unpricedModelCount, 0, "codex agg: nothing unpriced")
+    expect(!priced.todayHasUnpriced && !priced.last7DaysHasUnpriced, "codex agg: no lower-bound flags")
+    expectEqual(priced.perModel.count, 2, "codex agg: per-model breakdown has both models")
+    expectEqual(priced.perModel.first?.model, "gpt-5.6-sol", "codex agg: per-model sorted by cost desc")
+
+    // An unpriced model: tokens count, cost does not, totals become lower bounds.
+    let mixed = aggregateCodexUsage(turnsBySession: ["s.jsonl": [lunaTurn, mystery, mystery]],
+                                    priceBook: book, now: now, calendar: cal)
+    expect(abs(mixed.todayCost - 1.42) < 1e-9, "codex agg: unpriced turns add no cost")
+    expectEqual(mixed.todayTotal, 3_000_040, "codex agg: unpriced turns still count as tokens")
+    expectEqual(mixed.unpricedModelCount, 1, "codex agg: the same unpriced model counts once")
+    expect(mixed.todayHasUnpriced && mixed.last7DaysHasUnpriced && mixed.last30DaysHasUnpriced
+           && mixed.monthToDateHasUnpriced, "codex agg: every window containing it is a lower bound")
+    let unpricedRow = mixed.perModel.first { $0.model == "codex-auto-review" }
+    expect(unpricedRow != nil && unpricedRow?.cost == nil, "codex agg: unpriced model row has no cost")
+    expectEqual(mixed.perModel.last?.model, "codex-auto-review", "codex agg: unpriced rows sort after priced ones")
+
+    // A model outside a window does not make that window a lower bound.
+    let old = CodexTurn(timestamp: cal.date(byAdding: .day, value: -20, to: now)!, inputTokens: 5, cachedInputTokens: 0,
+                        outputTokens: 5, totalTokens: 10, model: "codex-auto-review")
+    let aged = aggregateCodexUsage(turnsBySession: ["s.jsonl": [lunaTurn, old]], priceBook: book, now: now, calendar: cal)
+    expect(!aged.todayHasUnpriced && !aged.last7DaysHasUnpriced, "codex agg: old unpriced turn leaves today/7d exact")
+    expect(aged.last30DaysHasUnpriced, "codex agg: but the 30-day total is a lower bound")
+
+    // No price book at all: tokens only, and the summary says why costs are absent.
+    let none = aggregateCodexUsage(turnsBySession: ["s.jsonl": [lunaTurn]], priceBook: nil, now: now, calendar: cal)
+    expect(!none.pricesAvailable, "codex agg: no book → pricesAvailable false")
+    expectEqual(none.todayTotal, 3_000_000, "codex agg: no book still counts tokens")
+    expectEqual(none.todayCost, 0, "codex agg: no book → zero cost")
+    expectEqual(none.unpricedModelCount, 0, "codex agg: no book does not report per-model unpriced counts")
+    expect(none.perModel.first?.cost == nil, "codex agg: no book → no per-model cost")
 }
 
 func testBudgetBarometer() {
@@ -664,6 +875,31 @@ func testLimitsOnlyLineStillReportsLimits() {
 
 /// Defensive branches in the spend-control parser: malformed and out-of-range
 /// values must degrade rather than surface a wrong gauge.
+func testCodexPlanParseOutcome() {
+    func outcome(_ s: String) -> CodexPlanUsage.ParseOutcome { CodexPlanUsage.parseOutcome(s.data(using: .utf8)!) }
+    expectEqual(outcome(#"{"plan_type":"plus"}"#), .noSpendControl, "outcome: no spend_control key is a plan without a limit")
+    expectEqual(outcome(#"{"plan_type":"plus","spend_control":null}"#), .noSpendControl, "outcome: null spend_control is a plan without a limit")
+    expectEqual(outcome(#"{"plan_type":"plus","spend_control":{"reached":false}}"#), .noSpendControl, "outcome: no individual_limit key is a plan without a limit")
+    expectEqual(outcome(#"{"plan_type":"plus","spend_control":{"individual_limit":null}}"#), .noSpendControl, "outcome: null individual_limit is a plan without a limit")
+    expectEqual(outcome(#"{"spend_control":{"individual_limit":{"used":"1"}}}"#), .badShape, "outcome: limit missing is a changed shape")
+    expectEqual(outcome(#"{"spend_control":{"individual_limit":{"limit":"5"}}}"#), .badShape, "outcome: used missing is a changed shape")
+    expectEqual(outcome(#"{"spend_control":{"individual_limit":"4300"}}"#), .badShape, "outcome: non-dictionary limit is a changed shape")
+    expectEqual(outcome(#"{"spend_control":"x"}"#), .badShape, "outcome: non-dictionary spend_control is a changed shape")
+    expectEqual(outcome("{}"), .badShape, "outcome: an empty object is not a usage response")
+    expectEqual(outcome(#"{"error":{"message":"rate limited"}}"#), .badShape, "outcome: an error envelope is not a usage response")
+    expectEqual(outcome(#"{"spend_control":null}"#), .badShape, "outcome: no plan_type means the body is not trusted to say 'no limit'")
+    expect({ if case .parsed = outcome(#"{"spend_control":{"individual_limit":{"limit":"5","used":"1"}}}"#) { return true }; return false }(),
+           "outcome: a real limit parses even without plan_type")
+    expectEqual(outcome("not json"), .badShape, "outcome: a body that is not a JSON object is a changed shape")
+    if case .parsed(let p) = outcome(#"{"spend_control":{"individual_limit":{"limit":"10","used":"5"}}}"#) {
+        expectEqual(p.usedPercent, 50, "outcome: valid limit parses")
+    } else { expect(false, "outcome: valid limit parses") }
+    expect(CodexPlanUsage.parse(#"{"spend_control":{"individual_limit":{"used":"1"}}}"#.data(using: .utf8)!) == nil,
+           "outcome: parse() stays nil for a malformed limit")
+    expectEqual(codexLimitFailureText("bad_shape")?.severity, .warning, "outcome: bad_shape is a warning issue")
+    expect(!isTransientFailure("bad_shape"), "outcome: bad_shape raises immediately")
+}
+
 func testCodexPlanUsageDefensiveBranches() {
     // Grouped numerals are not Double-parseable; nil means "fall back to budget".
     expect(CodexPlanUsage.parse(#"{"spend_control":{"individual_limit":{"limit":"4,300","used":"100"}}}"#
@@ -842,9 +1078,8 @@ func testClaudeUsageCard() {
     expectEqual(meters(noScoped).count, 2, "claude card: no model-scoped bucket, no third meter")
 
     let failed = claudeUsageCard(snapshot: nil, failureReason: "http_401", updatedAt: now, now: now)
-    expectEqual(failed.blocks, [.callout(UsageCallout(text: "Cookie rejected or expired",
-                                                      detail: "Paste a fresh one from claude.ai", severity: .warning))],
-                "claude card: a failed fetch is one callout with the next step")
+    expectEqual(failed.blocks, [.note("Usage unavailable")],
+                "claude card: a failed fetch is one quiet note; the cause is in the Issues section")
     let waiting = claudeUsageCard(snapshot: nil, failureReason: nil, updatedAt: nil, now: now)
     expect(waiting.freshness == nil, "claude card: no freshness before the first fetch")
     expectEqual(waiting.blocks, [.note("Waiting for first fetch…")], "claude card: waiting note")
@@ -1329,7 +1564,7 @@ func testCodexUsageCard() {
         aggregateCodexUsage(turnsBySession: ["a.jsonl": [
             CodexTurn(timestamp: now.addingTimeInterval(-3600), inputTokens: inputTokens, cachedInputTokens: 0,
                       outputTokens: 0, totalTokens: inputTokens, model: "gpt-5.6-sol")]],
-            now: now, calendar: cal)
+            priceBook: fixturePriceBook(), now: now, calendar: cal)
     }
     func has(_ card: UsageCard, _ match: (UsageCardBlock) -> Bool) -> Bool { card.blocks.contains(where: match) }
     let light = summary(inputTokens: 1_000_000)
@@ -1366,20 +1601,527 @@ func testCodexUsageCard() {
                                 budget: 100, updatedAt: now, now: now, calendar: cal, locale: en)
     expectEqual(meters(budget).first?.title, "Monthly budget", "codex card: budget meter without a limit")
     expectEqual(meters(budget).first?.subtitle, "personal target", "codex card: budget says it is not a provider cap")
-    // 50M sol input tokens ≈ $200 against a $150 target.
+    // 50M sol input tokens, each request above the 272K tier ($10/M) = $500 against a $150 target.
     let over = codexUsageCard(summary: summary(inputTokens: 50_000_000), scanFailed: false, plan: nil,
                               planFailureReason: nil, budget: 150, updatedAt: now, now: now, calendar: cal, locale: en)
-    expectEqual(meters(over).first?.status?.text, "$50 over budget", "codex card: overshoot in whole dollars")
+    expectEqual(meters(over).first?.status?.text, "$350 over budget", "codex card: overshoot in whole dollars")
 
     let failed = codexUsageCard(summary: nil, scanFailed: true, plan: nil, planFailureReason: "no_token",
                                 budget: 100, updatedAt: now, now: now)
-    expect(failed.blocks.contains(.note("Sign in with the Codex CLI to show your monthly limit")),
-           "codex card: a missing token explains the absent credits meter")
+    expect(!failed.blocks.contains(.note("Sign in with the Codex CLI to show your monthly limit")),
+           "codex card: the sign-in explanation moved to the Issues section")
     expect(has(failed) { if case .callout(let c) = $0 { return c.text == "Codex usage unavailable" }; return false },
            "codex card: scan failure callout")
+
+    // Pricing states. Token counts always show; dollar figures only when they are real.
+    func stats(_ card: UsageCard) -> [UsageStat] {
+        for b in card.blocks { if case .stats(let s) = b { return s } }
+        return []
+    }
+    func notes(_ card: UsageCard) -> [String] {
+        card.blocks.compactMap { if case .note(let n) = $0 { return n }; return nil }
+    }
+    let mysteryTurn = CodexTurn(timestamp: now.addingTimeInterval(-60), inputTokens: 1_000, cachedInputTokens: 0,
+                                outputTokens: 0, totalTokens: 1_000, model: "codex-auto-review")
+    let solTurn = CodexTurn(timestamp: now.addingTimeInterval(-3600), inputTokens: 1_000_000, cachedInputTokens: 0,
+                            outputTokens: 0, totalTokens: 1_000_000, model: "gpt-5.6-sol")
+    let lowerBound = aggregateCodexUsage(turnsBySession: ["a.jsonl": [solTurn, mysteryTurn]],
+                                         priceBook: fixturePriceBook(), now: now, calendar: cal)
+    let lbCard = codexUsageCard(summary: lowerBound, scanFailed: false, plan: nil, planFailureReason: nil,
+                                budget: 100, updatedAt: now, now: now, calendar: cal, locale: en)
+    expectEqual(stats(lbCard).first?.value, "≥$10.0", "codex card: a total with an unpriced model is a lower bound")
+    expect(notes(lbCard).contains("1 model has no known price"), "codex card: singular unpriced-model note")
+    expectEqual(meters(lbCard).first?.valueText, "≥$10.0 of $100", "codex card: the budget meter shows the lower bound too")
+    let twoUnpriced = aggregateCodexUsage(
+        turnsBySession: ["a.jsonl": [solTurn, mysteryTurn,
+            CodexTurn(timestamp: now.addingTimeInterval(-30), inputTokens: 1, cachedInputTokens: 0,
+                      outputTokens: 0, totalTokens: 1, model: "other-unknown")]],
+        priceBook: fixturePriceBook(), now: now, calendar: cal)
+    let twoCard = codexUsageCard(summary: twoUnpriced, scanFailed: false, plan: nil, planFailureReason: nil,
+                                 budget: 100, updatedAt: now, now: now, calendar: cal, locale: en)
+    expect(notes(twoCard).contains("2 models have no known price"), "codex card: plural unpriced-model note")
+    let exactCard = codexUsageCard(summary: light, scanFailed: false, plan: nil, planFailureReason: nil,
+                                   budget: 100, updatedAt: now, now: now, calendar: cal, locale: en)
+    expectEqual(stats(exactCard).first?.value, "$10.0", "codex card: fully priced totals have no ≥")
+    expect(!notes(exactCard).contains { $0.contains("no known price") }, "codex card: no unpriced note when all priced")
+
+    let unpriced = aggregateCodexUsage(turnsBySession: ["a.jsonl": [solTurn]], priceBook: nil, now: now, calendar: cal)
+    for (status, text) in [(PricingStatus.loading, "Loading prices…"), (.unavailable, "Pricing unavailable")] {
+        let c = codexUsageCard(summary: unpriced, scanFailed: false, plan: nil, planFailureReason: nil,
+                               budget: 100, updatedAt: now, now: now, calendar: cal, locale: en, pricing: status)
+        expect(notes(c).contains(text), "codex card: \(text) note")
+        expectEqual(stats(c).first?.value, "–", "codex card: \(text) leaves no invented dollar figure")
+        expectEqual(stats(c).first?.detail, "1M tokens", "codex card: \(text) still shows token counts")
+        expect(!has(c) { if case .dailyChart = $0 { return true }; return false }, "codex card: no cost chart without prices")
+        expect(meters(c).isEmpty, "codex card: no budget meter without prices")
+    }
 }
 
 // MARK: - Run all tests
+
+// MARK: - Issues
+
+func testIssueCenterDebounce() {
+    let t = Date(timeIntervalSince1970: 1_800_000_000)
+    var c = IssueCenter()
+    func network(_ at: Date) {
+        c.reportFailure(.claudeUsage, transient: true, severity: .error, title: "Network error", detail: nil, now: at)
+    }
+    network(t)
+    expect(c.issues.isEmpty && c.worst == nil, "issues: the first transient failure raises nothing")
+    network(t.addingTimeInterval(300))
+    expectEqual(c.issues.count, 1, "issues: the second consecutive transient failure raises")
+    expectEqual(c.issues.first?.since, t.addingTimeInterval(300), "issues: since is when it was raised")
+    network(t.addingTimeInterval(600))
+    expectEqual(c.issues.first?.since, t.addingTimeInterval(300), "issues: a continuing failure keeps its since")
+    c.reportSuccess(.claudeUsage)
+    expect(c.issues.isEmpty, "issues: success clears")
+    network(t.addingTimeInterval(900))
+    expect(c.issues.isEmpty, "issues: success resets the count, so one new failure stays silent")
+
+    c.reportFailure(.codexLimit, transient: false, severity: .error, title: "Sign-in expired", detail: "Run codex",
+                    now: t)
+    expectEqual(c.issues.map(\.title), ["Sign-in expired"], "issues: a non-transient failure raises at once")
+    expectEqual(c.worst, .error, "issues: worst reflects the raised severity")
+
+    // Sources are independent: one source's failures do not count toward another's.
+    var d = IssueCenter()
+    d.reportFailure(.codexScan, transient: true, severity: .warning, title: "a", detail: nil, now: t)
+    d.reportFailure(.codexLimit, transient: true, severity: .warning, title: "b", detail: nil, now: t)
+    expect(d.issues.isEmpty, "issues: failure counts are per source")
+    d.reportSuccess(.claudeScan)
+    expect(d.issues.isEmpty, "issues: success for an idle source is a no-op")
+}
+
+func testIssueCenterOrdering() {
+    let t = Date(timeIntervalSince1970: 1_800_000_000)
+    var c = IssueCenter()
+    c.reportFailure(.pricing, transient: false, severity: .warning, title: "old warning", detail: nil, now: t)
+    c.reportFailure(.codexScan, transient: false, severity: .warning, title: "new warning", detail: nil,
+                    now: t.addingTimeInterval(60))
+    c.reportFailure(.claudeUsage, transient: false, severity: .error, title: "error", detail: nil,
+                    now: t.addingTimeInterval(120))
+    expectEqual(c.issues.map(\.title), ["error", "old warning", "new warning"],
+                "issues: errors first, then oldest first within a severity")
+    expectEqual(c.worst, .error, "issues: worst is the highest severity")
+    c.reportSuccess(.claudeUsage)
+    expectEqual(c.worst, .warning, "issues: worst drops when the error clears")
+    expect(IssueSeverity.warning < IssueSeverity.error, "issues: error outranks warning")
+}
+
+func testPricingStaleness() {
+    let now = Date(timeIntervalSince1970: 1_800_000_000)
+    let day = 86_400.0
+    expect(pricingStaleness(fetchedAt: now.addingTimeInterval(-2 * day), now: now) == nil,
+           "pricing staleness: silent at 2 days")
+    expect(pricingStaleness(fetchedAt: now.addingTimeInterval(-3 * day), now: now) == nil,
+           "pricing staleness: silent at exactly 3 days")
+    expectEqual(pricingStaleness(fetchedAt: now.addingTimeInterval(-3 * day - 1), now: now), .warning,
+                "pricing staleness: warning just past 3 days")
+    expect(pricingStaleness(fetchedAt: now.addingTimeInterval(day), now: now) == nil,
+           "pricing staleness: a future fetch time is not stale")
+}
+
+func testIssueCenterPricing() {
+    let now = Date(timeIntervalSince1970: 1_800_000_000)
+    let day = 86_400.0
+    var c = IssueCenter()
+    let net = PricingFailure(kind: .network, message: "The Internet connection appears to be offline.")
+    let http503 = PricingFailure(kind: .http(503), message: "HTTP 503")
+    let http404 = PricingFailure(kind: .http(404), message: "HTTP 404")
+    let bad = PricingFailure(kind: .badData, message: "price file had no usable models")
+    c.reportPricing(.failed(http404), fetchedAt: nil, now: now)
+    expectEqual(c.issues.map(\.title), ["Pricing unavailable"], "pricing issue: no cache and a 4xx is immediate")
+    expectEqual(c.worst, .error, "pricing issue: no cache is an error")
+    expect(c.issues.first?.detail?.contains("HTTP 404") == true, "pricing issue: the detail shows the real reason")
+    expect(c.issues.first?.detail?.contains("network connection") == false, "pricing issue: no network advice for a 4xx")
+    c.reportSuccess(.pricing)
+    c.reportPricing(.failed(bad), fetchedAt: nil, now: now)
+    expectEqual(c.issues.count, 1, "pricing issue: a schema failure is immediate")
+    c.reportSuccess(.pricing)
+    c.reportPricing(.failed(net), fetchedAt: nil, now: now)
+    expect(c.issues.isEmpty, "pricing issue: one network failure with no cache is debounced")
+    c.reportPricing(.failed(net), fetchedAt: nil, now: now)
+    expectEqual(c.issues.map(\.title), ["Pricing unavailable"], "pricing issue: a repeated network failure raises")
+    expect(c.issues.first?.detail?.contains("offline") == true && c.issues.first?.detail?.contains("network connection") == true,
+           "pricing issue: network errors carry the error text and the connection advice")
+    c.reportSuccess(.pricing)
+    c.reportPricing(.cacheWriteFailed("The file couldn't be saved"), fetchedAt: now, now: now)
+    expectEqual(c.issues.map(\.title), ["Prices could not be saved"], "pricing issue: a failed cache write warns")
+    expectEqual(c.worst, .warning, "pricing issue: a failed cache write is a warning")
+    expect(c.issues.first?.detail?.contains("couldn't be saved") == true, "pricing issue: the cache write error text is shown")
+    c.reportPricing(.fresh, fetchedAt: now, now: now)
+    expect(c.issues.isEmpty, "pricing issue: a fetch that lands clears it")
+    c.reportPricing(.failed(http503), fetchedAt: now.addingTimeInterval(-day), now: now)
+    expect(c.issues.isEmpty, "pricing issue: a failed refresh on a 1-day-old cache is silent")
+    c.reportPricing(.failed(http503), fetchedAt: now.addingTimeInterval(-4 * day), now: now)
+    expect(c.issues.isEmpty, "pricing issue: a first 5xx on a stale cache is debounced")
+    c.reportPricing(.failed(http503), fetchedAt: now.addingTimeInterval(-4 * day), now: now)
+    expectEqual(c.issues.map(\.title), ["Prices last updated 4 days ago"], "pricing issue: stale cache warns after a repeat")
+    expectEqual(c.worst, .warning, "pricing issue: stale cache is a warning")
+    c.reportPricing(.notModified, fetchedAt: now, now: now)
+    expect(c.issues.isEmpty, "pricing issue: a 304 clears it")
+}
+
+func testPricingRetryGate() {
+    let t = priceFixtureDate
+    let book = fixturePriceBook()
+    expect(PricingFailure(kind: .network, message: "").isTransient, "pricing failure: network is transient")
+    expect(PricingFailure(kind: .http(502), message: "").isTransient, "pricing failure: 5xx is transient")
+    expect(!PricingFailure(kind: .http(404), message: "").isTransient, "pricing failure: 4xx is not transient")
+    expect(!PricingFailure(kind: .badData, message: "").isTransient, "pricing failure: a bad file is not transient")
+    expect(PricingFailure(kind: .network, message: "").suggestsNetworkCheck, "pricing failure: only network errors suggest a network check")
+    expect(!PricingFailure(kind: .http(503), message: "").suggestsNetworkCheck, "pricing failure: 5xx does not suggest a network check")
+
+    let stale = t.addingTimeInterval(PriceBook.maxAge + 60)
+    expect(shouldAttemptPricingRefresh(book: nil, lastFailureAt: nil, now: t), "retry gate: no book downloads")
+    expect(!shouldAttemptPricingRefresh(book: book, lastFailureAt: nil, now: t.addingTimeInterval(3600)), "retry gate: a fresh book does not")
+    expect(shouldAttemptPricingRefresh(book: book, lastFailureAt: nil, now: stale), "retry gate: a stale book downloads")
+    expect(!shouldAttemptPricingRefresh(book: book, lastFailureAt: stale.addingTimeInterval(-60), now: stale),
+           "retry gate: a failure a minute ago blocks a retry")
+    expect(!shouldAttemptPricingRefresh(book: nil, lastFailureAt: stale.addingTimeInterval(-3599), now: stale),
+           "retry gate: just under an hour still blocks")
+    expect(shouldAttemptPricingRefresh(book: nil, lastFailureAt: stale.addingTimeInterval(-3600), now: stale),
+           "retry gate: an hour after the failure retries")
+}
+
+func testBudgetRemaining() {
+    let complete = budgetRemaining(monthCost: 25, budget: 100, monthHasUnpriced: false)
+    expectEqual(complete.remaining, 75, "budget remaining: complete spend gives a percent")
+    expectEqual(complete.text, "75% left", "budget remaining: complete spend wording")
+    let unknown = budgetRemaining(monthCost: 0, budget: 100, monthHasUnpriced: true)
+    expect(unknown.remaining == nil, "budget remaining: unpriced usage is unknown, not 100% left")
+    expectEqual(unknown.text, "–", "budget remaining: unknown shows a dash")
+    expect(budgetRemaining(monthCost: 40, budget: 100, monthHasUnpriced: true).remaining == nil,
+           "budget remaining: a lower-bound spend under budget is unknown")
+    let over = budgetRemaining(monthCost: 130, budget: 100, monthHasUnpriced: false)
+    expectEqual(over.remaining, 0, "budget remaining: over budget is empty")
+    expectEqual(over.text, "$30.0 over", "budget remaining: overshoot wording")
+    let overLower = budgetRemaining(monthCost: 130, budget: 100, monthHasUnpriced: true)
+    expectEqual(overLower.text, "≥$30.0 over", "budget remaining: a lower-bound overshoot is prefixed")
+    expectEqual(overLower.remaining, 0, "budget remaining: a lower-bound overshoot is still known")
+}
+
+func testFailureWording() {
+    expect(isTransientFailure("network") && isTransientFailure("http_5xx"), "wording: network and 5xx are transient")
+    expect(!isTransientFailure("http_401") && !isTransientFailure("bad_shape") && !isTransientFailure("no_cookie"),
+           "wording: auth and parse failures are not transient")
+    expect(codexLimitFailureText("no_spend_control") == nil, "wording: no spend control is not a failure")
+    expectEqual(codexLimitFailureText("http_401")?.severity, .error, "wording: expired Codex sign-in is an error")
+    expectEqual(codexLimitFailureText("no_token")?.title, "Codex not signed in", "wording: missing token")
+    expectEqual(codexLimitFailureText("network")?.severity, .warning, "wording: Codex limit failures keep the budget meter")
+    expect(codexLimitFailureText("something_new") != nil, "wording: unknown reasons still report")
+    expectEqual(claudeScanFailureText("no_projects_dir").title, "Claude logs not found", "wording: missing Claude projects folder")
+    expectEqual(claudeScanFailureText("scan_failed").title, "Claude log scan failed", "wording: other Claude scan failures")
+    let partial = claudeScanFailureText("partial_read")
+    expectEqual(partial.title, "Some Claude logs could not be read", "wording: partial Claude read")
+    expect(partial.detail.contains("low"), "wording: partial read says estimates may be low")
+    for reason in ["no_projects_dir", "partial_read", "scan_failed"] {
+        expect(!claudeScanFailureText(reason).detail.contains("~/.claude"),
+               "wording: \(reason) does not hard-code ~/.claude (the home directory can be overridden)")
+    }
+    expectEqual(codexScanFailureText("no_sessions_dir").title, "Codex logs not found", "wording: missing sessions dir")
+    expectEqual(codexScanFailureText("other").title, "Codex log scan failed", "wording: unknown scan failure")
+}
+
+func testIssuesCard() {
+    let now = Date(timeIntervalSince1970: 1_800_000_000)
+    expect(issuesCard([], now: now) == nil, "issues card: absent when there are no issues")
+    let issues = [
+        Issue(source: .claudeUsage, severity: .error, title: "Cookie rejected or expired",
+              detail: "Paste a fresh one from claude.ai", since: now.addingTimeInterval(-7200)),
+        Issue(source: .pricing, severity: .warning, title: "Prices last updated 4 days ago", detail: nil, since: now),
+    ]
+    guard let card = issuesCard(issues, now: now) else { return expect(false, "issues card: expected a card") }
+    expect(card.provider == nil, "issues card: belongs to no provider")
+    expectEqual(card.title, "2 issues", "issues card: title counts the issues")
+    expectEqual(card.blocks, [
+        .callout(UsageCallout(text: "Cookie rejected or expired",
+                              detail: "Paste a fresh one from claude.ai · since 2h ago", severity: .critical)),
+        .callout(UsageCallout(text: "Prices last updated 4 days ago", detail: nil, severity: .warning)),
+    ], "issues card: one callout per issue, errors critical, age appended")
+    expectEqual(issuesCard([issues[1]], now: now)?.title, "1 issue", "issues card: singular title")
+}
+
+
+// MARK: - Claude log parsing, pricing and card
+
+/// One assistant log line. `output` varies between repeats of the same message (a
+/// repeat written mid-stream has a smaller count).
+func claudeLine(id: String? = "msg_1", req: String? = "req_1", at: String = "2026-08-26T19:00:00.000Z",
+                model: String = "claude-sonnet-x", input: Int = 10, output: Int = 5, cacheRead: Int = 0,
+                flatWrite: Int = 0, split: (Int, Int)? = nil, sidechain: Bool = false) -> String {
+    var usage = "\"input_tokens\":\(input),\"output_tokens\":\(output),\"cache_read_input_tokens\":\(cacheRead),"
+        + "\"cache_creation_input_tokens\":\(flatWrite)"
+    if let split {
+        usage += ",\"cache_creation\":{\"ephemeral_5m_input_tokens\":\(split.0),\"ephemeral_1h_input_tokens\":\(split.1)}"
+    }
+    let msgId = id.map { "\"id\":\"\($0)\"," } ?? ""
+    let reqId = req.map { ",\"requestId\":\"\($0)\"" } ?? ""
+    return "{\"type\":\"assistant\",\"isSidechain\":\(sidechain),\"timestamp\":\"\(at)\"\(reqId),"
+        + "\"message\":{\(msgId)\"model\":\"\(model)\",\"usage\":{\(usage)}}}"
+}
+
+func testParseClaudeLog() {
+    // Same message on three lines (streaming), then a second message.
+    let log = [
+        claudeLine(output: 10),
+        claudeLine(output: 50),
+        claudeLine(output: 50),
+        claudeLine(id: "msg_2", req: "req_2", at: "2026-08-26T19:05:00.000Z", input: 7, output: 3, sidechain: true),
+        #"{"type":"user","timestamp":"2026-08-26T19:00:00.000Z","message":{"role":"user","content":"hi"}}"#,
+        #"{"type":"assistant","timestamp":"2026-08-26T19:00:00.000Z","message":{"id":"m","model":"x"}}"#,
+        claudeLine(id: "msg_z", req: "req_z", input: 0, output: 0),
+        "not json",
+        claudeLine(id: "msg_3", req: "req_3", at: "garbage"),
+    ].joined(separator: "\n")
+    let turns = parseClaudeLog(log)
+    expectEqual(turns.count, 2, "claude log: repeated lines count once; lines without usage, zero usage, bad JSON and bad time are skipped")
+    expectEqual(turns.first?.outputTokens, 50, "claude log: the copy with the final output count is kept")
+    expectEqual(turns.last?.inputTokens, 7, "claude log: sidechain messages are included")
+    expectEqual(turns.first?.key, "msg_1|req_1", "claude log: key is message id + request id")
+
+    // A message with no ids cannot be matched, so identical lines are all kept.
+    expectEqual(parseClaudeLog([claudeLine(id: nil, req: nil), claudeLine(id: nil, req: nil)].joined(separator: "\n")).count, 2,
+                "claude log: lines with no ids are never merged")
+    // Id without a request id still dedupes on the id.
+    expectEqual(parseClaudeLog([claudeLine(req: nil), claudeLine(req: nil)].joined(separator: "\n")).count, 1,
+                "claude log: message id alone is a key")
+
+    // Cache writes: breakdown wins; flat-only goes to 5 minutes; an unexplained flat remainder too.
+    let split = parseClaudeLine(claudeLine(flatWrite: 300, split: (100, 200)))
+    expectEqual(split?.cacheWrite5mTokens, 100, "claude log: 5m write from the breakdown")
+    expectEqual(split?.cacheWrite1hTokens, 200, "claude log: 1h write from the breakdown")
+    let flat = parseClaudeLine(claudeLine(flatWrite: 300))
+    expectEqual(flat?.cacheWrite5mTokens, 300, "claude log: flat cache write with no breakdown is priced at the 5-minute rate")
+    expectEqual(flat?.cacheWrite1hTokens, 0, "claude log: flat cache write has no 1h part")
+    let partial = parseClaudeLine(claudeLine(flatWrite: 350, split: (100, 200)))
+    expectEqual(partial?.cacheWrite5mTokens, 150, "claude log: flat total beyond the breakdown goes to 5m")
+    expectEqual(parseClaudeLine(claudeLine(input: 0, output: 0, flatWrite: 5))?.cacheWrite5mTokens, 5,
+                "claude log: a cache-write-only message still counts")
+}
+
+func testClaudeCost() {
+    let book = fixturePriceBook()   // claude-sonnet-x: in 3e-6, out 1.5e-5, read 3e-7, 5m 3.75e-6, 1h 6e-6, >200k tier
+    let at = Date(timeIntervalSince1970: 1_790_000_000)
+    func cost(_ t: ClaudeTurn) -> Double? { costOfClaudeTurn(t, priceBook: book) }
+    // Cache reads are billed at the read rate, not the input rate, and 5m/1h writes at their own rates.
+    let t = ClaudeTurn(timestamp: at, model: "claude-sonnet-x", inputTokens: 1000, outputTokens: 500,
+                       cacheReadTokens: 2000, cacheWrite5mTokens: 100, cacheWrite1hTokens: 200)
+    expect(abs((cost(t) ?? 0) - 0.012675) < 1e-9, "claude cost: input + cache read + output + 5m + 1h write, got \(cost(t) ?? -1)")
+    // Input 150K alone is under the 200K tier; with 60K of cache reads the prompt is 210K and the tier applies.
+    let longPrompt = ClaudeTurn(timestamp: at, model: "claude-sonnet-x", inputTokens: 150_000, outputTokens: 1000,
+                                cacheReadTokens: 60_000)
+    expect(abs((cost(longPrompt) ?? 0) - 0.9405) < 1e-9, "claude cost: tier threshold counts cache reads, got \(cost(longPrompt) ?? -1)")
+    let shortPrompt = ClaudeTurn(timestamp: at, model: "claude-sonnet-x", inputTokens: 150_000, outputTokens: 1000)
+    expect(abs((cost(shortPrompt) ?? 0) - 0.4650) < 1e-9, "claude cost: below the threshold bills the base rates, got \(cost(shortPrompt) ?? -1)")
+    expect(cost(ClaudeTurn(timestamp: at, model: "claude-unknown", inputTokens: 1, outputTokens: 1)) == nil,
+           "claude cost: a model with no price has no cost")
+    expect(costOfClaudeTurn(t, priceBook: nil) == nil, "claude cost: no price book, no cost")
+}
+
+func testAggregateClaudeUsage() {
+    let (cal, now) = codexTestCalendar()   // 2026-08-26 14:00 Denver
+    func turn(_ key: String?, daysAgo: Int, hour: Int = 9, model: String = "claude-sonnet-x",
+              input: Int = 1000, output: Int = 100, cacheRead: Int = 0) -> ClaudeTurn {
+        let day = cal.date(byAdding: .day, value: -daysAgo, to: cal.startOfDay(for: now))!
+        return ClaudeTurn(timestamp: cal.date(byAdding: .hour, value: hour, to: day)!, model: model,
+                          inputTokens: input, outputTokens: output, cacheReadTokens: cacheRead, key: key)
+    }
+    // $ per turn at defaults: 1000*3e-6 + 100*1.5e-5 = $0.0045
+    let one = 0.0045
+    let files = [
+        "a.jsonl": [turn("m1", daysAgo: 0), turn("m2", daysAgo: 3), turn("m3", daysAgo: 20), turn("m4", daysAgo: 40)],
+        // A resumed session replays m1 and m2 into a second file: they must not count twice.
+        "b.jsonl": [turn("m1", daysAgo: 0), turn("m2", daysAgo: 3), turn("m5", daysAgo: 0, cacheRead: 10_000)],
+    ]
+    let s = aggregateClaudeUsage(turnsBySession: files, priceBook: fixturePriceBook(), now: now, calendar: cal)
+    // m5 adds 10K cache reads at 3e-7 = $0.003 on top of $0.0045.
+    expect(abs(s.todayCost - (2 * one + 0.003)) < 1e-9, "claude agg: today counts m1 and m5 once, got \(s.todayCost)")
+    expectEqual(s.todayTotal, 1100 + 11_100, "claude agg: total tokens include cache reads")
+    expect(abs(s.last7DaysCost - (3 * one + 0.003)) < 1e-9, "claude agg: 7 days adds m2, got \(s.last7DaysCost)")
+    expect(abs(s.last30DaysCost - (4 * one + 0.003)) < 1e-9, "claude agg: 30 days adds m3, excludes m4, got \(s.last30DaysCost)")
+    expect(abs(s.monthToDateCost - (4 * one + 0.003)) < 1e-9, "claude agg: month to date (Aug 6 is in August)")
+    expectEqual(s.daily.count, 30, "claude agg: 30-day daily series")
+    expectEqual(s.sessionsToday, 2, "claude agg: both files were active today")
+    expectEqual(s.perModel.map(\.model), ["claude-sonnet-x"], "claude agg: one model over 7 days")
+    expect(s.pricesAvailable && s.unpricedModelCount == 0 && !s.todayHasUnpriced, "claude agg: everything priced")
+
+    // An unpriced model adds tokens, no cost, flags every window it is in, and is counted once.
+    let mixed = aggregateClaudeUsage(turnsBySession: ["a.jsonl": [
+        turn("m1", daysAgo: 0), turn("x1", daysAgo: 0, model: "claude-mystery", input: 500, output: 5),
+        turn("x2", daysAgo: 20, model: "claude-mystery")]],
+        priceBook: fixturePriceBook(), now: now, calendar: cal)
+    expect(abs(mixed.todayCost - one) < 1e-9, "claude agg: unpriced model adds no cost")
+    expectEqual(mixed.todayTotal, 1100 + 505, "claude agg: unpriced model still adds tokens")
+    expect(mixed.todayHasUnpriced && mixed.last7DaysHasUnpriced && mixed.last30DaysHasUnpriced && mixed.monthToDateHasUnpriced,
+           "claude agg: windows containing an unpriced model are lower bounds")
+    expectEqual(mixed.unpricedModelCount, 1, "claude agg: the unpriced model is counted once")
+    expectEqual(mixed.perModel.map(\.model), ["claude-sonnet-x", "claude-mystery"], "claude agg: unpriced model ranks after priced ones")
+
+    // No price book: tokens only, nothing flagged as a lower bound.
+    let bare = aggregateClaudeUsage(turnsBySession: files, now: now, calendar: cal)
+    expect(!bare.pricesAvailable && bare.todayCost == 0 && !bare.todayHasUnpriced, "claude agg: no price book means no costs")
+
+    // A turn dated in the future is ignored.
+    let future = aggregateClaudeUsage(turnsBySession: ["a.jsonl": [
+        ClaudeTurn(timestamp: now.addingTimeInterval(3600), model: "claude-sonnet-x", inputTokens: 5, outputTokens: 5, key: "f")]],
+        priceBook: fixturePriceBook(), now: now, calendar: cal)
+    expect(future.lastActivity == nil && future.todayTotal == 0, "claude agg: future-dated turns are ignored")
+}
+
+func testClaudeUsageCardExtras() {
+    let (cal, now) = codexTestCalendar()
+    let en = Locale(identifier: "en_US")
+    let turns = [ClaudeTurn(timestamp: now.addingTimeInterval(-3600), model: "claude-sonnet-x", inputTokens: 1000,
+                            outputTokens: 100, key: "m1")]
+    let summary = aggregateClaudeUsage(turnsBySession: ["a": turns], priceBook: fixturePriceBook(), now: now, calendar: cal)
+    func kinds(_ card: UsageCard) -> [String] {
+        card.blocks.map {
+            switch $0 {
+            case .meter: return "meter"
+            case .stats: return "stats"
+            case .dailyChart: return "chart"
+            case .breakdown: return "models"
+            case .callout: return "callout"
+            case .note(let n): return "note:\(n)"
+            case .sectionHeader(_, _, let c): return c ? "header:collapsed" : "header:expanded"
+            }
+        }
+    }
+    let spendOnly = UsageSnapshot.parse(usageBasedFixture.data(using: .utf8)!)
+    expect(spendOnly?.spendOnly != nil, "claude extras: fixture is a usage-based org")
+    let card = claudeUsageCard(snapshot: spendOnly, failureReason: nil, updatedAt: now, now: now, calendar: cal, locale: en,
+                               extrasEnabled: true, summary: summary)
+    expectEqual(Array(kinds(card).prefix(5)), ["meter", "header:expanded", "stats", "chart", "models"],
+                "claude extras: tiles, chart and models sit beneath the spend meter")
+    expect(kinds(card).contains("note:Estimated from Claude Code logs on this Mac"), "claude extras: footnote names the source")
+    expect(card.blocks.contains { if case .stats(let t) = $0 { return t.map(\.label) == ["Today", "7 days", "30 days", "This month"] }; return false },
+           "claude extras: the same four tiles as Codex")
+
+    let off = claudeUsageCard(snapshot: spendOnly, failureReason: nil, updatedAt: now, now: now, calendar: cal, locale: en)
+    expectEqual(kinds(off), ["meter"], "claude extras: nothing is added without a Claude projects folder")
+    let waiting = claudeUsageCard(snapshot: spendOnly, failureReason: nil, updatedAt: now, now: now, calendar: cal, locale: en,
+                                  extrasEnabled: true)
+    expectEqual(kinds(waiting).last, "note:Waiting for first scan…", "claude extras: waiting note before the first scan")
+    let failed = claudeUsageCard(snapshot: spendOnly, failureReason: nil, updatedAt: now, now: now, calendar: cal, locale: en,
+                                 extrasEnabled: true, scanFailed: true)
+    expectEqual(kinds(failed), ["meter", "callout"], "claude extras: a failed scan leaves the meter and adds a callout")
+    let noPrices = claudeUsageCard(snapshot: spendOnly, failureReason: nil, updatedAt: now, now: now, calendar: cal, locale: en,
+                                   extrasEnabled: true,
+                                   summary: aggregateClaudeUsage(turnsBySession: ["a": turns], now: now, calendar: cal),
+                                   pricing: .unavailable)
+    expect(kinds(noPrices).contains("note:Pricing unavailable") && !kinds(noPrices).contains("chart"),
+           "claude extras: without prices the card says so and draws no chart")
+
+    // Codex shows the same footnote wording.
+    let codex = codexUsageCard(summary: aggregateCodexUsage(turnsBySession: [:], now: now, calendar: cal), scanFailed: false,
+                               plan: nil, planFailureReason: nil, budget: 100, updatedAt: now, now: now, calendar: cal, locale: en)
+    expect(kinds(codex).contains("note:Estimated from Codex logs on this Mac"), "codex card: footnote names the source")
+}
+
+func testPaceTooltip() {
+    let head = "At an even pace you'd be at 22% by now."
+    expectEqual(paceTooltip(pacePercent: 22.4, status: UsageStatusText("22% in reserve", .normal)),
+                head + " You're under that, with 22% in reserve.", "pace tooltip: under")
+    expectEqual(paceTooltip(pacePercent: 22, status: UsageStatusText("Runs out in 2h 10m", .warning)),
+                head + " You're past that. Runs out in 2h 10m.", "pace tooltip: over with a run-out")
+    expectEqual(paceTooltip(pacePercent: 22, status: UsageStatusText("11% in deficit", .warning)),
+                head + " You're past that, with 11% in deficit.", "pace tooltip: over, deficit fallback")
+    expectEqual(paceTooltip(pacePercent: 22, status: UsageStatusText("On pace", .normal)),
+                head + " You're right on it.", "pace tooltip: on the line")
+    expectEqual(paceTooltip(pacePercent: 22, status: UsageStatusText("Limit reached", .critical)),
+                head + " Limit reached.", "pace tooltip: limit reached")
+    expectEqual(paceTooltip(pacePercent: 22, status: nil), head, "pace tooltip: no verdict")
+}
+
+func testCollapsibleSections() {
+    let (cal, now) = codexTestCalendar()
+    let en = Locale(identifier: "en_US")
+    let turns = [ClaudeTurn(timestamp: now.addingTimeInterval(-3600), model: "claude-sonnet-x", inputTokens: 1000,
+                            outputTokens: 100, key: "m1")]
+    let summary = aggregateClaudeUsage(turnsBySession: ["a": turns], priceBook: fixturePriceBook(), now: now, calendar: cal)
+    let spendOnly = UsageSnapshot.parse(usageBasedFixture.data(using: .utf8)!)
+    func card(_ collapsed: Set<String>, summary: ClaudeSummary? = summary) -> UsageCard {
+        claudeUsageCard(snapshot: spendOnly, failureReason: nil, updatedAt: now, now: now, calendar: cal, locale: en,
+                        extrasEnabled: true, summary: summary, collapsed: collapsed)
+    }
+    func kinds(_ c: UsageCard) -> [String] {
+        c.blocks.map {
+            switch $0 {
+            case .meter: return "meter"
+            case .stats: return "stats"
+            case .dailyChart: return "chart"
+            case .breakdown: return "models"
+            case .callout: return "callout"
+            case .note(let n): return "note:\(n)"
+            case .sectionHeader(_, _, let c): return c ? "header:collapsed" : "header:expanded"
+            }
+        }
+    }
+
+    // Keys: one per provider, stable across releases.
+    expectEqual(sectionCollapseKey(provider: .claude, section: CardSection.stats), "section_collapsed.claude.stats",
+                "collapse key: provider and section")
+    expect(sectionCollapseKey(provider: .claude, section: CardSection.stats) != sectionCollapseKey(provider: .codex, section: CardSection.stats),
+           "collapse key: providers do not share state")
+
+    // Nothing collapsed: one toggle row, then the usual stats.
+    expect(card([]).blocks.contains(.sectionHeader(section: CardSection.stats, title: "Stats", collapsed: false)),
+           "collapse: an empty set leaves the stats expanded")
+    expectEqual(Array(kinds(card([])).prefix(5)), ["meter", "header:expanded", "stats", "chart", "models"], "collapse: expanded order")
+
+    // Collapsed: the toggle row stays, the stats body and the notes hide, the meter is untouched.
+    let hidden = card(Set(CardSection.all))
+    expectEqual(kinds(hidden), ["meter", "header:collapsed"],
+                "collapse: only the toggle row remains of the stats area, notes included")
+    expect(hidden.blocks.contains(.sectionHeader(section: CardSection.stats, title: "Stats", collapsed: true)),
+           "collapse: the header is titled Stats")
+    expect(kinds(card([])).contains("note:Estimated from Claude Code logs on this Mac"),
+           "collapse: expanded card has the footnote that collapsing hides")
+
+    // No prices: the toggle still covers the tiles; chart and models are absent either way.
+    let noPrices = aggregateClaudeUsage(turnsBySession: ["a": turns], now: now, calendar: cal)
+    let bare = card([], summary: noPrices)
+    expect(kinds(bare).contains("header:expanded") && !kinds(bare).contains("chart") && !kinds(bare).contains("models"),
+           "collapse: without prices the toggle covers the tiles only")
+    let idle = card(Set(CardSection.all), summary: aggregateClaudeUsage(turnsBySession: [:], priceBook: fixturePriceBook(),
+                                                                         now: now, calendar: cal))
+    expect(!kinds(idle).contains { $0.hasPrefix("header:") }, "collapse: a card with no activity has nothing to toggle")
+
+    // The Codex card takes the same input.
+    let codex = codexUsageCard(summary: aggregateCodexUsage(turnsBySession: [:], now: now, calendar: cal), scanFailed: false,
+                               plan: nil, planFailureReason: nil, budget: 100, updatedAt: now, now: now, calendar: cal,
+                               locale: en, collapsed: Set(CardSection.all))
+    expect(codex.blocks.allSatisfy { if case .stats = $0 { return false }; if case .dailyChart = $0 { return false }
+                                     if case .breakdown = $0 { return false }; return true },
+           "collapse: codex card carries no stats body when collapsed")
+
+    // Codex with real activity: a budget meter, then the toggle row.
+    let codexTurn = CodexTurn(timestamp: now.addingTimeInterval(-3600), inputTokens: 1000, cachedInputTokens: 0,
+                              outputTokens: 100, totalTokens: 1100, model: "gpt-5.6-luna")
+    let active = aggregateCodexUsage(turnsBySession: ["s": [codexTurn]], priceBook: fixturePriceBook(), now: now, calendar: cal)
+    func codexCard(_ collapsed: Set<String>) -> UsageCard {
+        codexUsageCard(summary: active, scanFailed: false, plan: nil, planFailureReason: nil, budget: 100,
+                       updatedAt: now, now: now, calendar: cal, locale: en, collapsed: collapsed)
+    }
+    expectEqual(kinds(codexCard(Set(CardSection.all))), ["meter", "header:collapsed"],
+                "collapse: codex card with activity keeps the meter and the toggle row only")
+    expectEqual(Array(kinds(codexCard([])).prefix(3)), ["meter", "header:expanded", "stats"],
+                "collapse: codex card with activity expanded shows the header and stats")
+    expect(kinds(codexCard([])).contains("note:Estimated from Codex logs on this Mac"),
+           "collapse: codex expanded card has the footnote")
+
+    // A failed usage fetch does not hide the local stats.
+    let failedFetch = claudeUsageCard(snapshot: nil, failureReason: "network", updatedAt: now, now: now, calendar: cal,
+                                      locale: en, extrasEnabled: true, summary: summary)
+    expectEqual(Array(kinds(failedFetch).prefix(3)), ["note:Usage unavailable", "header:expanded", "stats"],
+                "claude extras: a failed fetch still shows the stats")
+
+    expectEqual(UsageCardBlock.sectionHeader(section: "stats", title: "Stats", collapsed: false).sectionID, CardSection.stats,
+                "section id: the header carries it")
+    expect(UsageCardBlock.note("x").sectionID == nil, "section id: notes have none")
+}
 
 print("Running ClusageTests…")
 testFullLiveFixture()
@@ -1396,6 +2138,11 @@ testRefreshIntervalNormalize()
 testParseCodexTokenCountLine()
 testParseCodexModelAndLimitLines()
 testAggregateCodexUsage()
+testPriceBookFilter()
+testPriceBookCodableAndFreshness()
+testPriceBookRateRejection()
+testPriceBookDateSuffixMatching()
+testRequestCostPicksHighestTier()
 testCodexPricing()
 testBudgetBarometer()
 testFormatCostAndTokens()
@@ -1411,6 +2158,7 @@ testMonthToDateOnFirstOfMonth()
 testFutureDatedTurnIsIgnored()
 testLimitsOnlyLineStillReportsLimits()
 testCodexPlanUsageDefensiveBranches()
+testCodexPlanParseOutcome()
 testCodexDailySeries()
 testCodexDailySeriesAcrossDST()
 testUsagePace()
@@ -1429,6 +2177,20 @@ testWeeklyOnlyParse()
 testBindingWeekly()
 testMenuBarWeeklyPace()
 testWeeklyOnlyCard()
+testIssueCenterDebounce()
+testIssueCenterOrdering()
+testPricingStaleness()
+testIssueCenterPricing()
+testPricingRetryGate()
+testBudgetRemaining()
+testFailureWording()
+testIssuesCard()
+testParseClaudeLog()
+testClaudeCost()
+testAggregateClaudeUsage()
+testClaudeUsageCardExtras()
+testCollapsibleSections()
+testPaceTooltip()
 
 if failures == 0 {
     print("OK — all tests passed")

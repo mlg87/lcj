@@ -109,6 +109,8 @@ final class StatusBarView: NSView {
     /// Which layout to draw (MenuBarStyleStore). AppDelegate repaints every
     /// minute in .remaining and .centerDash so the countdowns stay current.
     var style: MenuBarStyle = .grid
+    /// Worst current issue (IssueCenter.worst); nil draws no badge.
+    var issueSeverity: IssueSeverity?
 
     /// Codex renders when the user wants it AND either it has data or it is the
     /// only provider selected. The data condition keeps Claude-only Macs from
@@ -159,11 +161,13 @@ final class StatusBarView: NSView {
     /// Compute the total drawing width for the current content.
     /// Called externally by AppDelegate to set statusItem.length.
     func preferredWidth() -> CGFloat {
+        let layoutWidth: CGFloat
         switch style {
-        case .grid:      return gridPreferredWidth()
-        case .remaining: return remainingPreferredWidth()
-        case .centerDash: return centerDashPreferredWidth()
+        case .grid:       layoutWidth = gridPreferredWidth()
+        case .remaining:  layoutWidth = remainingPreferredWidth()
+        case .centerDash: layoutWidth = centerDashPreferredWidth()
         }
+        return layoutWidth + (issueSeverity == nil ? 0 : Self.badgeStripW)
     }
 
     private func gridPreferredWidth() -> CGFloat {
@@ -243,7 +247,45 @@ final class StatusBarView: NSView {
             case .remaining: drawRemaining()
             case .centerDash: drawCenterDash()
             }
+            drawIssueBadge()
         }
+    }
+
+    // MARK: - Issue badge
+
+    /// The badge gets its own strip at the right edge (added to preferredWidth) so it
+    /// never overlaps text in any of the three layouts.
+    private static let badgeStripW: CGFloat = 9
+    private static let badgeSize: CGFloat = 7
+
+    /// Shape as well as colour tells the severity: a yellow triangle for a warning,
+    /// a red circle for an error, so it reads without colour vision. A thin dark
+    /// edge keeps the yellow legible on a light menu bar and the red on a dark one.
+    private func drawIssueBadge() {
+        guard let severity = issueSeverity else { return }
+        let size = Self.badgeSize
+        let center = NSPoint(x: bounds.maxX - Self.badgeStripW / 2 - 0.5, y: bounds.midY)
+        let rect = NSRect(x: center.x - size / 2, y: center.y - size / 2, width: size, height: size)
+        let path: NSBezierPath
+        let fill: NSColor
+        switch severity {
+        case .warning:
+            path = NSBezierPath()
+            path.move(to: NSPoint(x: rect.midX, y: rect.maxY))
+            path.line(to: NSPoint(x: rect.maxX, y: rect.minY))
+            path.line(to: NSPoint(x: rect.minX, y: rect.minY))
+            path.close()
+            fill = NSColor(srgbRed: 0xFA / 255, green: 0xB2 / 255, blue: 0x19 / 255, alpha: 1)
+        case .error:
+            path = NSBezierPath(ovalIn: rect)
+            fill = NSColor(srgbRed: 0xE5 / 255, green: 0x48 / 255, blue: 0x48 / 255, alpha: 1)
+        }
+        path.lineJoinStyle = .round
+        fill.setFill()
+        path.fill()
+        NSColor.black.withAlphaComponent(0.45).setStroke()
+        path.lineWidth = 0.75
+        path.stroke()
     }
 
     private func drawGrid() {
@@ -642,17 +684,14 @@ final class StatusBarView: NSView {
                                  text: "\(left)% left\(reset)",
                                  band: band(forPercent: plan.usedPercent))]
         }
-        guard let s = codexSummary else {
+        // No prices (still loading, or unavailable): there is no dollar spend to compare to the budget.
+        guard let s = codexSummary, s.pricesAvailable else {
             return [RemainingRow(label: "Mo", remaining: nil, text: "– · ↻–", band: nil)]
         }
         let mtd = s.monthToDateCost
-        let left = 100 - budgetFillPercent(monthCost: mtd, budget: codexBudget)
         let reset = menuBarCountdown(to: startOfNextMonth(after: now), from: now)
-        // Past the budget, "0% left" hides how far past; say the overshoot instead.
-        let text = mtd > codexBudget
-            ? "\(formatCost(mtd - codexBudget)) over · ↻\(reset)"
-            : "\(left)% left · ↻\(reset)"
-        return [RemainingRow(label: "Budget", remaining: left, text: text,
+        let r = budgetRemaining(monthCost: mtd, budget: codexBudget, monthHasUnpriced: s.monthToDateHasUnpriced)
+        return [RemainingRow(label: "Budget", remaining: r.remaining, text: "\(r.text) · ↻\(reset)",
                              band: budgetBand(monthCost: mtd, budget: codexBudget))]
     }
 
@@ -811,11 +850,15 @@ final class StatusBarView: NSView {
                     name: "GPT", week: plan.usedPercent, dashed: nil,
                     valueText: "\(budgetMonthLabel(resetsAt: plan.resetsAt)) \(plan.usedPercent)% · \(used)",
                     resetsAt: plan.resetsAt, resetApplies: !isMonthBoundaryReset(plan.resetsAt)))
-            } else if let summary = codexSummary {
-                let month = budgetFillPercent(monthCost: summary.monthToDateCost, budget: codexBudget)
+            } else if let summary = codexSummary, summary.pricesAvailable {
+                // Unknown month-to-date spend (unpriced models) shows no percent and no bar.
+                let month = budgetRemaining(monthCost: summary.monthToDateCost, budget: codexBudget,
+                                            monthHasUnpriced: summary.monthToDateHasUnpriced)
+                    .remaining.map { 100 - $0 }
+                let sevenDay = formatCost(summary.last7DaysCost, lowerBound: summary.last7DaysHasUnpriced)
                 rows.append(CenterDashRow(
                     name: "GPT", week: month, dashed: nil,
-                    valueText: "MO\(month) · 7D\(formatCost(summary.last7DaysCost))",
+                    valueText: "MO\(month.map(String.init) ?? "–") · 7D\(sevenDay)",
                     resetsAt: startOfNextMonth(after: renderDate)))
             } else {
                 rows.append(CenterDashRow(name: "GPT", week: nil, dashed: nil,
@@ -1048,9 +1091,10 @@ final class StatusBarView: NSView {
             monthPercent = plan.usedPercent
             monthColor = fillColor(for: plan.usedPercent)
             monthReset = menuBarShortDate(plan.resetsAt)
-        } else if let s = codexSummary {
+        } else if let s = codexSummary, s.pricesAvailable {
             let mtd = s.monthToDateCost
-            month = codexShowsDollars ? formatCost(mtd) : formatTokens(s.monthToDateTotal)
+            month = codexShowsDollars
+                ? formatCost(mtd, lowerBound: s.monthToDateHasUnpriced) : formatTokens(s.monthToDateTotal)
             monthPercent = budgetFillPercent(monthCost: mtd, budget: codexBudget)
             monthColor = color(for: budgetBand(monthCost: mtd, budget: codexBudget))
             monthReset = nil
@@ -1066,9 +1110,13 @@ final class StatusBarView: NSView {
                                 monthPercent: monthPercent, monthColor: monthColor,
                                 monthReset: monthReset)
         }
+        // Without prices a dollar column would read $0.00; token counts stay true.
+        let dollars = codexShowsDollars && s.pricesAvailable
         return CodexDisplay(
-            day:  codexShowsDollars ? formatCost(s.todayCost)     : formatTokens(s.todayTotal),
-            week: codexShowsDollars ? formatCost(s.last7DaysCost) : formatTokens(s.last7DaysTotal),
+            day:  dollars ? formatCost(s.todayCost, lowerBound: s.todayHasUnpriced)
+                          : formatTokens(s.todayTotal),
+            week: dollars ? formatCost(s.last7DaysCost, lowerBound: s.last7DaysHasUnpriced)
+                          : formatTokens(s.last7DaysTotal),
             month: month,
             monthPercent: monthPercent, monthColor: monthColor,
             monthReset: monthReset)
