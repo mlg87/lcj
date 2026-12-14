@@ -1379,6 +1379,72 @@ func testCodexUsageCard() {
            "codex card: scan failure callout")
 }
 
+/// Plus/Pro: wham/usage reports the 5-hour and weekly windows; the session logs hold the
+/// values from this Mac's last Codex turn and go stale once the account is used elsewhere.
+func testCodexAccountLimits() {
+    let (cal, now) = codexTestCalendar()
+    let en = Locale(identifier: "en_US")
+    // Real Plus response shape (2026-12-13), ids removed.
+    let plusBody = Data(#"""
+    {"plan_type":"plus","rate_limit":{"allowed":true,"limit_reached":false,
+      "primary_window":{"used_percent":32,"limit_window_seconds":18000,"reset_after_seconds":1340,"reset_at":1797225082},
+      "secondary_window":{"used_percent":15,"limit_window_seconds":604800,"reset_after_seconds":432762,"reset_at":1797656504}},
+     "code_review_rate_limit":null,"additional_rate_limits":null,
+     "credits":{"has_credits":false,"unlimited":false,"overage_limit_reached":false,"balance":"0"},
+     "spend_control":{"reached":false,"individual_limit":null},"rate_limit_reached_type":null}
+    """#.utf8)
+    guard let plus = CodexLimitStatus.parse(whamUsage: plusBody) else {
+        expect(false, "account limits: Plus body parses")
+        return
+    }
+    expectEqual(plus.primaryUsedPercent, 32, "account limits: 5-hour used_percent")
+    expectEqual(plus.primaryResetsAt, Date(timeIntervalSince1970: 1797225082), "account limits: 5-hour reset_at")
+    expectEqual(plus.secondaryUsedPercent, 15, "account limits: weekly used_percent")
+    expectEqual(plus.secondaryResetsAt, Date(timeIntervalSince1970: 1797656504), "account limits: weekly reset_at")
+    expectEqual(plus.planType, "plus", "account limits: plan_type")
+    expectEqual(plus.hasCredits, false, "account limits: has_credits")
+    expect(!plus.isLimited, "account limits: no add-on credits on Plus with windows left is not a block")
+    expect(CodexPlanUsage.parse(plusBody) == nil, "account limits: Plus has no spend control")
+
+    let business = CodexLimitStatus.parse(whamUsage: Data(#"{"plan_type":"business","rate_limit":null,"credits":{"has_credits":true}}"#.utf8))
+    expect(business?.primaryUsedPercent == nil && business?.secondaryUsedPercent == nil,
+           "account limits: null rate_limit leaves both windows empty")
+    expect(CodexLimitStatus.parse(whamUsage: Data("not json".utf8)) == nil, "account limits: non-JSON body → nil")
+    expect(CodexLimitStatus.parse(whamUsage: Data(#"{"error":{"message":"x"}}"#.utf8)) == nil,
+           "account limits: a body without plan_type is not a usage response")
+
+    // The newest local log, from a turn long before: 3% / 4%, 5-hour window already reset.
+    let stale = CodexLimitStatus(planType: "plus", hasCredits: false, creditBalance: nil,
+                                 spendControlReached: nil, rateLimitReachedType: nil,
+                                 primaryUsedPercent: 3, primaryResetsAt: now.addingTimeInterval(-3600),
+                                 secondaryUsedPercent: 4, secondaryResetsAt: now.addingTimeInterval(86_400 * 5))
+    let summary = aggregateCodexUsage(turnsBySession: ["a.jsonl": [
+        CodexTurn(timestamp: now.addingTimeInterval(-86_400), inputTokens: 1000, cachedInputTokens: 0,
+                  outputTokens: 0, totalTokens: 1000, model: "gpt-5.6-sol")]],
+        limitStatus: stale, now: now, calendar: cal)
+    func callouts(_ card: UsageCard) -> [UsageCallout] {
+        card.blocks.compactMap { if case .callout(let c) = $0 { return c }; return nil }
+    }
+
+    let live = codexUsageCard(summary: summary, scanFailed: false, plan: nil, accountLimits: plus,
+                              planFailureReason: nil, budget: 100, updatedAt: now, now: now, calendar: cal, locale: en)
+    expectEqual(meters(live).prefix(2).map(\.fillPercent), [32, 15], "codex card: ChatGPT's windows replace the log's")
+    expect(callouts(live).isEmpty, "codex card: no out-of-credits callout on Plus with windows left")
+
+    let fallback = codexUsageCard(summary: summary, scanFailed: false, plan: nil, planFailureReason: "network",
+                                  budget: 100, updatedAt: now, now: now, calendar: cal, locale: en)
+    expectEqual(meters(fallback).prefix(2).map(\.fillPercent), [3, 4], "codex card: log windows when the fetch failed")
+    expect(callouts(fallback).isEmpty, "codex card: log has_credits false beside windows is not a block either")
+
+    // A credit-only plan (no windows) that ran out is still blocked, and says who reported it.
+    let outOfCredits = CodexLimitStatus(planType: "business", hasCredits: false, creditBalance: nil,
+                                        spendControlReached: nil, rateLimitReachedType: nil, primaryUsedPercent: nil)
+    let blocked = codexUsageCard(summary: summary, scanFailed: false, plan: nil, accountLimits: outOfCredits,
+                                 planFailureReason: nil, budget: 100, updatedAt: now, now: now, calendar: cal, locale: en)
+    expectEqual(callouts(blocked).first, UsageCallout(text: "Out of credits", detail: "Reported by ChatGPT", severity: .critical),
+                "codex card: out of credits without windows is a block")
+}
+
 // MARK: - Run all tests
 
 print("Running ClusageTests…")
@@ -1425,6 +1491,7 @@ testWorkingDays()
 testWorkingDaysCards()
 testCodexUsdLimit()
 testCodexUsageCard()
+testCodexAccountLimits()
 testWeeklyOnlyParse()
 testBindingWeekly()
 testMenuBarWeeklyPace()

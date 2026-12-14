@@ -101,6 +101,11 @@ final class StatusBarView: NSView {
     /// Monthly spend-control state from ChatGPT; when present the MO cell is a
     /// true percent-of-limit gauge instead of the $-budget barometer.
     var codexPlan: CodexPlanUsage?
+    /// Rate-limit state from ChatGPT; nil when the last fetch failed.
+    var codexAccountLimits: CodexLimitStatus?
+    /// ChatGPT's limits, else the ones in the newest local session log (stale once the account
+    /// is used elsewhere, so only a fallback).
+    var codexLimits: CodexLimitStatus? { codexAccountLimits ?? codexSummary?.limitStatus }
     /// Which providers the user wants shown (ProviderVisibilityStore).
     var visibility: ProviderVisibility = .both
     /// Reference "now" for countdown text, set by AppDelegate once per repaint so
@@ -791,7 +796,7 @@ final class StatusBarView: NSView {
     private func centerDashRows() -> [CenterDashRow] {
         var rows: [CenterDashRow] = []
         if showsCodexColumn {
-            let limits = codexSummary?.limitStatus
+            let limits = codexLimits
             let primary = limits?.primaryUsedPercent
             let secondary = limits?.secondaryUsedPercent
             if primary != nil || secondary != nil {

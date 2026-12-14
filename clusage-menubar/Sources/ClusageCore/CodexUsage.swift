@@ -49,9 +49,9 @@ public struct CodexTurn: Equatable, Sendable, Codable {
     }
 }
 
-/// Plan/limit flags mirrored from the newest `rate_limits` payload seen.
-/// On business/credit plans everything interesting is null today; these fields
-/// exist so the app starts surfacing limits the moment the backend reports them.
+/// Plan/limit flags, from ChatGPT's wham/usage endpoint (`CodexLimitStatus.parse(whamUsage:)`)
+/// or, when that fetch fails, the newest `rate_limits` payload in the local session logs.
+/// Business/credit plans report no windows; Plus/Pro plans report the 5-hour and weekly ones.
 public struct CodexLimitStatus: Equatable, Sendable, Codable {
     public let planType: String?
     public let hasCredits: Bool?
@@ -82,10 +82,14 @@ public struct CodexLimitStatus: Equatable, Sendable, Codable {
     }
 
     /// True when any signal says usage is being blocked or capped right now.
+    ///
+    /// `has_credits: false` blocks only a plan with no rate-limit windows. Plus/Pro report it
+    /// whenever no add-on credits were bought, because credits only extend usage past the
+    /// windows, so a Plus account with most of its 5-hour window left is not "out of credits".
     public var isLimited: Bool {
         if spendControlReached == true { return true }
         if rateLimitReachedType != nil { return true }
-        if hasCredits == false { return true }
+        if hasCredits == false, primaryUsedPercent == nil, secondaryUsedPercent == nil { return true }
         return false
     }
 }
@@ -284,21 +288,8 @@ private func codexLimitStatus(payload: [String: Any]) -> CodexLimitStatus? {
     guard let rl = payload["rate_limits"] as? [String: Any] else { return nil }
 
     let credits = rl["credits"] as? [String: Any]
-    func window(_ key: String) -> (percent: Int?, reset: Date?) {
-        guard let value = rl[key] as? [String: Any] else { return (nil, nil) }
-        let percent = (value["used_percent"] as? NSNumber).map {
-            clampPercent(Int($0.doubleValue.rounded()))
-        }
-        // Accept both spellings: the wham/usage API says reset_at, while the
-        // CLI's rate-limit window type says resets_at. No populated window has
-        // been observed in local logs yet, so the test fixtures are synthetic.
-        let reset = ((value["resets_at"] ?? value["reset_at"]) as? NSNumber).map {
-            Date(timeIntervalSince1970: $0.doubleValue)
-        }
-        return (percent, reset)
-    }
-    let primary = window("primary")
-    let secondary = window("secondary")
+    let primary = codexLimitWindow(rl["primary"])
+    let secondary = codexLimitWindow(rl["secondary"])
 
     return CodexLimitStatus(
         planType: rl["plan_type"] as? String,
@@ -311,6 +302,19 @@ private func codexLimitStatus(payload: [String: Any]) -> CodexLimitStatus? {
         secondaryUsedPercent: secondary.percent,
         secondaryResetsAt: secondary.reset
     )
+}
+
+/// One rate-limit window: `used_percent` (clamped) and its reset as epoch seconds. Accepts
+/// both spellings: the wham/usage API says `reset_at`, the session logs say `resets_at`.
+func codexLimitWindow(_ value: Any?) -> (percent: Int?, reset: Date?) {
+    guard let window = value as? [String: Any] else { return (nil, nil) }
+    let percent = (window["used_percent"] as? NSNumber).map {
+        clampPercent(Int($0.doubleValue.rounded()))
+    }
+    let reset = ((window["resets_at"] ?? window["reset_at"]) as? NSNumber).map {
+        Date(timeIntervalSince1970: $0.doubleValue)
+    }
+    return (percent, reset)
 }
 
 /// Formatter construction dominates scan cost (~0.6 ms per call, once per

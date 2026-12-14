@@ -412,16 +412,19 @@ public func claudeUsageCard(snapshot: UsageSnapshot?, failureReason: String?, up
 // MARK: - Codex card
 
 /// The Codex card, assembled from the three Codex lanes: the session-log scan
-/// (`summary` / `scanFailed`), the ChatGPT spend-control fetch (`plan` /
+/// (`summary` / `scanFailed`), the ChatGPT usage fetch (`plan` / `accountLimits` /
 /// `planFailureReason`) and the personal `budget` used when no limit exists.
+/// `accountLimits` replaces the limits in the session logs, which are only as fresh as the
+/// last Codex turn on this Mac.
 public func codexUsageCard(summary: CodexSummary?, scanFailed: Bool,
-                           plan: CodexPlanUsage?, planFailureReason: String?,
+                           plan: CodexPlanUsage?, accountLimits: CodexLimitStatus? = nil,
+                           planFailureReason: String?,
                            budget: Double, updatedAt: Date?, now: Date,
                            calendar: Calendar = .current,
                            locale: Locale = .autoupdatingCurrent,
                            workingDays: WorkingDaysSettings = .disabled) -> UsageCard {
     var blocks: [UsageCardBlock] = []
-    let limits = summary?.limitStatus
+    let limits = accountLimits ?? summary?.limitStatus
     let hasWindows = limits?.primaryUsedPercent != nil || limits?.secondaryUsedPercent != nil
 
     // Limits first: they are what the menu bar raised the question about.
@@ -462,8 +465,8 @@ public func codexUsageCard(summary: CodexSummary?, scanFailed: Bool,
         if limits.spendControlReached == true { reason = "Org spend control reached" }
         else if let type = limits.rateLimitReachedType { reason = "Rate limit reached (\(type))" }
         else if limits.hasCredits == false { reason = "Out of credits" }
-        blocks.append(.callout(UsageCallout(text: reason, detail: "Reported by the latest Codex session",
-                                            severity: .critical)))
+        let source = accountLimits != nil ? "Reported by ChatGPT" : "Reported by the latest Codex session"
+        blocks.append(.callout(UsageCallout(text: reason, detail: source, severity: .critical)))
     } else if let balance = limits?.creditBalance {
         blocks.append(.note("Credits remaining: \(formatCost(balance))"))
     }
