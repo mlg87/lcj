@@ -428,19 +428,15 @@ public func codexUsageCard(summary: CodexSummary?, scanFailed: Bool,
     let hasWindows = limits?.primaryUsedPercent != nil || limits?.secondaryUsedPercent != nil
 
     // Limits first: they are what the menu bar raised the question about.
-    if let limits, hasWindows {
-        if let p = limits.primaryUsedPercent {
-            blocks.append(.meter(limitMeter(
-                title: "Session", subtitle: "5-hour",
-                bucket: Bucket(percent: p, resetsAt: limits.primaryResetsAt, label: "5H"),
-                windowLength: UsageWindow.fiveHours, now: now, calendar: calendar, locale: locale)))
-        }
-        if let s = limits.secondaryUsedPercent {
-            blocks.append(.meter(limitMeter(
-                title: "Weekly", subtitle: nil,
-                bucket: Bucket(percent: s, resetsAt: limits.secondaryResetsAt, label: "WEEK"),
-                windowLength: UsageWindow.week, now: now, calendar: calendar, locale: locale)))
-        }
+    if let session = limits?.sessionBucket {
+        blocks.append(.meter(limitMeter(
+            title: "Session", subtitle: "5-hour", bucket: session,
+            windowLength: UsageWindow.fiveHours, now: now, calendar: calendar, locale: locale)))
+    }
+    if let week = limits?.weeklyBucket {
+        blocks.append(.meter(limitMeter(
+            title: "Weekly", subtitle: nil, bucket: week,
+            windowLength: UsageWindow.week, now: now, calendar: calendar, locale: locale)))
     }
     if let plan {
         blocks.append(.meter(spendControlMeter(plan, now: now, calendar: calendar, locale: locale,

@@ -81,6 +81,16 @@ public struct CodexLimitStatus: Equatable, Sendable, Codable {
         self.secondaryResetsAt = secondaryResetsAt
     }
 
+    /// The 5-hour window, nil when not reported (business/credit plans).
+    public var sessionBucket: Bucket? {
+        primaryUsedPercent.map { Bucket(percent: $0, resetsAt: primaryResetsAt, label: "5H") }
+    }
+
+    /// The weekly window, nil when not reported (business/credit plans).
+    public var weeklyBucket: Bucket? {
+        secondaryUsedPercent.map { Bucket(percent: $0, resetsAt: secondaryResetsAt, label: "WEEK") }
+    }
+
     /// True when any signal says usage is being blocked or capped right now.
     ///
     /// `has_credits: false` blocks only a plan with no rate-limit windows. Plus/Pro report it
