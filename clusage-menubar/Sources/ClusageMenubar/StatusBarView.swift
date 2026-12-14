@@ -826,7 +826,7 @@ final class StatusBarView: NSView {
             if primary != nil || secondary != nil {
                 rows.append(CenterDashRow(
                     name: "GPT", week: secondary, dashed: primary,
-                    valueText: "W\(secondary.map(String.init) ?? "–") · H\(primary.map(String.init) ?? "–")",
+                    valueText: "\(dashValue("Wk", secondary)) · \(dashValue("5h", primary))",
                     resetsAt: primary != nil ? limits?.primaryResetsAt : limits?.secondaryResetsAt))
             } else if let plan = codexPlan {
                 // Monthly is the long window, so it takes the solid fill.
@@ -864,9 +864,9 @@ final class StatusBarView: NSView {
             let evenBurn = usagePace(usedPercent: Double(week?.percent ?? 0), resetsAt: week?.resetsAt,
                                      windowLength: UsageWindow.week, now: renderDate)
                 .map { Int($0.expectedPercent.rounded()) }
-            var value = "W\(week.map { String($0.percent) } ?? "–")"
+            var value = dashValue("Wk", week?.percent)
             if let scoped = snap?.weeklyScoped {
-                value += " · \(menuBarShortLabel(scoped.label))\(scoped.percent)"
+                value += " · \(dashValue(menuBarShortLabel(scoped.label), scoped.percent))"
             }
             rows.append(CenterDashRow(name: "CLD", week: week?.percent, dashed: evenBurn,
                                       valueText: value, resetsAt: week?.resetsAt))
@@ -876,10 +876,16 @@ final class StatusBarView: NSView {
             rows.append(CenterDashRow(name: "CLD",
                                       week: week,
                                       dashed: hour,
-                                      valueText: "W\(week.map(String.init) ?? "–") · H\(hour.map(String.init) ?? "–")",
+                                      valueText: "\(dashValue("Wk", week)) · \(dashValue("5h", hour))",
                                       resetsAt: isDegraded ? nil : snapshot?.session?.resetsAt))
         }
         return rows
+    }
+
+    /// One Center Dash limit value, named the way the Remaining layout names it: "Wk 15%",
+    /// "5h –". Bare letters ("W15 · H32") did not say which number was which.
+    private func dashValue(_ label: String, _ percent: Int?) -> String {
+        "\(label) \(percent.map { "\($0)%" } ?? "–")"
     }
 
     private func centerDashPreferredWidth() -> CGFloat {
