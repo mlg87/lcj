@@ -11,6 +11,15 @@
 ///       "used_percent":84,"remaining_percent":16,
 ///       "reset_after_seconds":380033,"reset_at":1788220801}}}
 ///
+/// The same response carries the account's rate-limit windows, populated on Plus/Pro
+/// (null `rate_limit` on business plans), which `CodexLimitStatus.parse(whamUsage:)` reads:
+///
+///   {"plan_type":"plus","rate_limit":{"allowed":true,"limit_reached":false,
+///      "primary_window":{"used_percent":32,"limit_window_seconds":18000,"reset_at":1797225082},
+///      "secondary_window":{"used_percent":15,"limit_window_seconds":604800,"reset_at":1797656504}},
+///    "credits":{"has_credits":false,"balance":"0"},"rate_limit_reached_type":null,
+///    "spend_control":{"reached":false,"individual_limit":null}}
+///
 /// This gives Codex a true percent-of-limit gauge, matching how the Claude
 /// column works. Note limit/used/remaining are JSON *strings*; percents are
 /// numbers; reset_at is epoch seconds. Undocumented internal endpoint (same
@@ -145,5 +154,36 @@ public struct CodexPlanUsage: Equatable, Sendable {
             reached: (spend["reached"] as? Bool) ?? false,
             planType: (doc["plan_type"] as? String).flatMap { $0.isEmpty ? nil : $0 },
             unit: CodexLimitUnit(json: limit["unit"]))
+    }
+}
+
+extension CodexLimitStatus {
+    /// Account-wide limits from the wham/usage response body. Returns nil unless the body is a
+    /// JSON object carrying `plan_type`: an empty object or an error envelope sent with HTTP 200
+    /// would otherwise replace the log's limits with empty ones.
+    ///
+    /// WHY the server and not the session logs: the logs hold the limits as of the last turn
+    /// this Mac's Codex CLI ran, so they go stale whenever the account is used elsewhere
+    /// (ChatGPT, another machine, another client signed in with the same account) or Codex sits
+    /// idle past a window reset.
+    public static func parse(whamUsage body: Data) -> CodexLimitStatus? {
+        guard let doc = try? JSONSerialization.jsonObject(with: body) as? [String: Any],
+              doc["plan_type"] is String
+        else { return nil }
+        let rateLimit = doc["rate_limit"] as? [String: Any]
+        let credits = doc["credits"] as? [String: Any]
+        let primary = codexLimitWindow(rateLimit?["primary_window"])
+        let secondary = codexLimitWindow(rateLimit?["secondary_window"])
+        return CodexLimitStatus(
+            planType: (doc["plan_type"] as? String).flatMap { $0.isEmpty ? nil : $0 },
+            hasCredits: credits?["has_credits"] as? Bool,
+            // Same rule as the log parser: a numeric balance only. Plus sends the string "0".
+            creditBalance: (credits?["balance"] as? NSNumber)?.doubleValue,
+            spendControlReached: (doc["spend_control"] as? [String: Any])?["reached"] as? Bool,
+            rateLimitReachedType: doc["rate_limit_reached_type"] as? String,
+            primaryUsedPercent: primary.percent,
+            primaryResetsAt: primary.reset,
+            secondaryUsedPercent: secondary.percent,
+            secondaryResetsAt: secondary.reset)
     }
 }

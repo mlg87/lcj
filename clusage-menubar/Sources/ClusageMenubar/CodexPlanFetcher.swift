@@ -1,5 +1,6 @@
-/// CodexPlanFetcher.swift — fetches the monthly Codex spend-control state from
-/// ChatGPT's internal usage endpoint (see ClusageCore.CodexPlanUsage).
+/// CodexPlanFetcher.swift — fetches the monthly Codex spend-control state and the
+/// account's rate-limit windows from ChatGPT's internal usage endpoint (see
+/// ClusageCore.CodexPlanUsage and CodexLimitStatus.parse(whamUsage:)).
 ///
 /// Auth is zero-setup: the Codex CLI already maintains an OAuth access token in
 /// ~/.codex/auth.json (tokens.access_token); we send it as a Bearer token, the
@@ -12,16 +13,16 @@
 /// a plain file the CLI keeps fresh, so there is no Keychain ACL problem to
 /// route around and nothing for the user to copy.
 ///
-/// Failure vocabulary: no_token / no_spend_control / http_401 / http_5xx /
-/// network / bad_shape. A stale token (401) self-heals the next time the user
-/// runs Codex.
+/// Failure vocabulary: no_token / http_401 / http_5xx / network / bad_shape.
+/// A stale token (401) self-heals the next time the user runs Codex.
 
 import ClusageCore
 import Foundation
 
 enum CodexPlanState {
-    case ok(CodexPlanUsage, updatedAt: Date)
-    /// reasons: no_token / no_spend_control / http_401 / network / bad_shape
+    /// `plan` is nil when the account has no spend control (Plus/Pro and plain business plans).
+    case ok(plan: CodexPlanUsage?, limits: CodexLimitStatus, updatedAt: Date)
+    /// reasons: no_token / http_401 / http_5xx / network / bad_shape
     case degraded(reason: String, updatedAt: Date)
 }
 
@@ -101,10 +102,9 @@ final class CodexPlanFetcher: @unchecked Sendable {
             return .degraded(reason: "http_5xx", updatedAt: now)
         }
 
-        guard let usage = CodexPlanUsage.parse(data) else {
-            // Valid response, but this plan exposes no spend control.
-            return .degraded(reason: "no_spend_control", updatedAt: now)
+        guard let limits = CodexLimitStatus.parse(whamUsage: data) else {
+            return .degraded(reason: "bad_shape", updatedAt: now)
         }
-        return .ok(usage, updatedAt: now)
+        return .ok(plan: CodexPlanUsage.parse(data), limits: limits, updatedAt: now)
     }
 }

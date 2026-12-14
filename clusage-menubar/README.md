@@ -42,16 +42,17 @@ cookie — paste it once, no keychain access, no API key setup.
   all-models week only when it is the tighter one (labelled `Wk(F)`). Codex shows
   the real monthly limit when ChatGPT reports one, otherwise your personal budget,
   labelled `Budget` so it can't be mistaken for a provider limit (past the budget
-  it reads `$18 over`). Dollar estimates and secondary limits live in the dropdown.
+  it reads `$18 over`). On Plus/Pro, Codex shows its own `5h` and `Wk` rows instead.
+  Dollar estimates and secondary limits live in the dropdown.
   Colour signals attention rather than consumption: neutral bars, **amber** when
   ≤30% remains, **red** when ≤10% remains.
 - **Center Dash** — a wider, glanceable two-row display inspired by a dashboard
   layout. Each provider gets one long track: the solid fill is weekly usage and
   the dashed overlay is five-hour usage; where the dashes cross the fill they are
-  cut out of it, so both stay readable. Compact `W12 · H46` values sit beside the
+  cut out of it, so both stay readable. Compact `Wk 12% · 5h 46%` values sit beside the
   tracks with the next five-hour reset countdown at the end. On Codex plans that
   do not expose primary/secondary rate-limit windows, the GPT row falls back to
-  a solid monthly-usage bar and `MO97 · 7D$…` instead of empty W/H values. Reset
+  a solid monthly-usage bar and `MO97 · 7D$…` instead of empty Wk/5h values. Reset
   countdowns are per row: GPT uses its monthly reset while Claude uses its
   five-hour reset.
 
@@ -112,6 +113,10 @@ RESETS 9:00 PM │  F  ▓▓▓░ 90%  │  MO ▓▓▓░ 84%  RST 8/31
   `RST` shows the reset date. Auth is zero-setup: the Bearer token is read fresh
   from the Codex CLI's own `~/.codex/auth.json`, never logged, never sent anywhere
   but `chatgpt.com`; a stale token self-heals the next time you run `codex`.
+- **Plus/Pro** — ChatGPT reports 5-hour and weekly limits from the same endpoint, so
+  the column shows them the way the Claude block does: `5H` gauge above `RESETS 2:39 AM`,
+  then `WK` gauge above the `7D` estimate. The local session logs also record these limits
+  but only as of this Mac's last Codex turn; they are used only when the fetch fails.
 - **`MO` fallback** — plans without spend controls report no limit at all, so the
   gauge instead frames month-to-date estimated cost against **Settings → Codex Column →
   Monthly Budget** (default $100/month): green at or under budget · yellow up to
@@ -234,7 +239,7 @@ model-specific one).
 |---|---|
 | Usage Grid | `WK` gauge above `RESETS Tue 3:04 PM`, then `F` gauge above `PACE 9% reserve` |
 | Remaining Capacity | `Wk ▰▰▰▱▱ 68% left · ↻4d2h` above `Pace 9% reserve` |
-| Center Dash | solid weekly fill; the dashes end where an even burn through the week would be now (dashes past the fill = reserve), then `W32 · F1` and the weekly reset countdown. The menu bar key names the dashes `even pace`. |
+| Center Dash | solid weekly fill; the dashes end where an even burn through the week would be now (dashes past the fill = reserve), then `Wk 32% · F 1%` and the weekly reset countdown. The menu bar key names the dashes `even pace`. |
 
 When a fetch fails, the week-first display is kept (with dashes) until the next
 successful response.
