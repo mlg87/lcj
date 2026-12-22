@@ -5,6 +5,33 @@ All notable changes to clusage-menubar.
 Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 Versioning: [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.13.0](https://github.com/mlg87/lcj/compare/clusage-menubar-v0.12.1...clusage-menubar-v0.13.0) (2026-12-22)
+
+
+### Features
+
+* **clusage-menubar:** add cost stats to the Claude card ([e40072d](https://github.com/mlg87/lcj/commit/e40072d9e67989939da28d1d98e30bc02ba205b0))
+* **clusage-menubar:** collapse card sections, remembered across restarts ([ab2b438](https://github.com/mlg87/lcj/commit/ab2b438b7e0e9a50db471013524691689570ebf8))
+* **clusage-menubar:** explain the pace marker on hover ([62631c0](https://github.com/mlg87/lcj/commit/62631c0415808850d2331837d2efb4c63f53c3a3))
+* **clusage-menubar:** live LiteLLM pricing, Claude cost stats, an issues surface and collapsible stats ([42b30eb](https://github.com/mlg87/lcj/commit/42b30eba2fbad4b78a5a8e98f46c55942c9c808c))
+* **clusage-menubar:** price Codex usage from LiteLLM instead of a built-in table ([1607166](https://github.com/mlg87/lcj/commit/16071663ea5bebf0aea0e200015a73e21814929e))
+* **clusage-menubar:** read Claude usage from Claude Code ([1e4a784](https://github.com/mlg87/lcj/commit/1e4a784e5d0343929dcd7eac9df554d02de914c5))
+* **clusage-menubar:** read Claude usage from Claude Code ([42781bb](https://github.com/mlg87/lcj/commit/42781bbe3934b3e54b9b270351297670b59fb986))
+* **clusage-menubar:** report fetch and scan failures in one place ([b15deb4](https://github.com/mlg87/lcj/commit/b15deb46c35dca9381b1e9eed04345994b85557e))
+
+
+### Bug Fixes
+
+* **clusage-menubar:** advise updating an old Claude Code, report bootstrap failures ([8551285](https://github.com/mlg87/lcj/commit/8551285e1f6a66eb98cb3c94c3ee9b5a97d1ff5c))
+* **clusage-menubar:** harden price matching, log scans and pricing failures ([c58f603](https://github.com/mlg87/lcj/commit/c58f603abe2994c812641c6cb88e4167f009bdaf))
+* **clusage-menubar:** keep live Codex limits when spend control is unreadable ([d0a1554](https://github.com/mlg87/lcj/commit/d0a155473d203bc7f0e1587f57cf5e3ece28d4d1))
+* **clusage-menubar:** name the Center Dash values Wk and 5h ([96088ed](https://github.com/mlg87/lcj/commit/96088edce0155c34cde2e05ba86db308e9b86197))
+* **clusage-menubar:** price long-context cache writes, keep readings through one failed fetch ([98d70ef](https://github.com/mlg87/lcj/commit/98d70ef812d632ca26a8c909cb6da869b5ceef83))
+* **clusage-menubar:** read Codex 5-hour and weekly limits from ChatGPT ([a2c9d1b](https://github.com/mlg87/lcj/commit/a2c9d1b0c6dc17d2d86a7dfed4b9efbaf23e38bf))
+* **clusage-menubar:** read Codex 5-hour and weekly limits from ChatGPT ([6038c55](https://github.com/mlg87/lcj/commit/6038c55a0ef53aa4e7d737c674a130eaebc2e1e8))
+* **clusage-menubar:** read Codex windows by length, show reached limits ([5f034fe](https://github.com/mlg87/lcj/commit/5f034fe9e0e9f526286ee07261338b5adcdd86a9))
+* **clusage-menubar:** show Codex 5-hour and weekly limits in the menu bar ([0494f03](https://github.com/mlg87/lcj/commit/0494f031e6ad324e856f6d5d5b0d7091e675eaab))
+
 ## [0.12.1](https://github.com/mlg87/lcj/compare/clusage-menubar-v0.12.0...clusage-menubar-v0.12.1) (2026-12-04)
 
 
