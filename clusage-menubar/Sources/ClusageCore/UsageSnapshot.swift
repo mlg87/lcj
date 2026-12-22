@@ -184,44 +184,7 @@ public struct UsageSnapshot: Equatable, Sendable {
 
         // -- Primary: limits[] --
         if let limits = doc["limits"] as? [[String: Any]], !limits.isEmpty {
-            var session: Bucket?
-            var weeklyScoped: Bucket?
-            var weeklyAll: Bucket?
-
-            for entry in limits {
-                guard let kind = entry["kind"] as? String else { continue }
-                // JSONSerialization returns NSNumber for all JSON numbers.
-                guard let percentNum = entry["percent"] as? NSNumber else { continue }
-
-                let percent = clampPercent(Int(percentNum.doubleValue.rounded()))
-                let resetsAt = parseResetDate(entry["resets_at"] as? String)
-
-                switch kind {
-                case "session":
-                    session = Bucket(percent: percent, resetsAt: resetsAt, label: "5H")
-                case "weekly_all":
-                    weeklyAll = Bucket(percent: percent, resetsAt: resetsAt, label: "WEEK")
-                case "weekly_scoped":
-                    // Label from scope.model.display_name; fall back to "MODEL".
-                    let displayName: String
-                    if let scope = entry["scope"] as? [String: Any],
-                       let model = scope["model"] as? [String: Any],
-                       let name = model["display_name"] as? String,
-                       !name.isEmpty {
-                        displayName = name.uppercased()
-                    } else {
-                        displayName = "MODEL"
-                    }
-                    weeklyScoped = Bucket(percent: percent, resetsAt: resetsAt, label: displayName)
-                default:
-                    break
-                }
-            }
-
-            // bad_shape: a non-empty limits[] means a plan org, so spend can't stand in.
-            if session == nil && weeklyAll == nil { return nil }
-            return UsageSnapshot(session: session, weeklyScoped: weeklyScoped, weeklyAll: weeklyAll, spend: spend,
-                                 weekByProduct: weekByProduct)
+            return plan(limits: limits, spend: spend, weekByProduct: weekByProduct)
         }
 
         // -- Fallback: five_hour / seven_day top-level objects --
@@ -250,6 +213,75 @@ public struct UsageSnapshot: Equatable, Sendable {
         }
         return UsageSnapshot(session: session, weeklyScoped: nil, weeklyAll: weeklyAll, spend: spend,
                              weekByProduct: weekByProduct)
+    }
+
+    /// Parse `usage_report.rate_limits` from Claude Code. Its `limits[]` rows match the web
+    /// endpoint's; a usage-based org has no rows and reports its budget in `extra_usage`.
+    /// nil when there are neither rows nor a monthly cap, or the rows are unrecognised.
+    static func parse(usageReportRateLimits rateLimits: [String: Any]) -> UsageSnapshot? {
+        guard let limits = rateLimits["limits"] as? [[String: Any]] else { return nil }
+        let spend = parseExtraUsage(rateLimits["extra_usage"])
+        if !limits.isEmpty { return plan(limits: limits, spend: spend, weekByProduct: []) }
+        return spend.map { UsageSnapshot(session: nil, weeklyScoped: nil, weeklyAll: nil, spend: $0) }
+    }
+
+    /// A plan org's snapshot from a non-empty `limits[]`. nil (bad_shape) without a session
+    /// or all-models week: spend can't stand in for limits that are there but unrecognised.
+    private static func plan(limits: [[String: Any]], spend: Spend?, weekByProduct: [WeekShare]) -> UsageSnapshot? {
+        var session: Bucket?
+        var weeklyScoped: Bucket?
+        var weeklyAll: Bucket?
+
+        for entry in limits {
+            guard let kind = entry["kind"] as? String else { continue }
+            // JSONSerialization returns NSNumber for all JSON numbers.
+            guard let percentNum = entry["percent"] as? NSNumber else { continue }
+
+            let percent = clampPercent(Int(percentNum.doubleValue.rounded()))
+            let resetsAt = parseResetDate(entry["resets_at"] as? String)
+
+            switch kind {
+            case "session":
+                session = Bucket(percent: percent, resetsAt: resetsAt, label: "5H")
+            case "weekly_all":
+                weeklyAll = Bucket(percent: percent, resetsAt: resetsAt, label: "WEEK")
+            case "weekly_scoped":
+                // Label from scope.model.display_name; fall back to "MODEL".
+                let displayName: String
+                if let scope = entry["scope"] as? [String: Any],
+                   let model = scope["model"] as? [String: Any],
+                   let name = model["display_name"] as? String,
+                   !name.isEmpty {
+                    displayName = name.uppercased()
+                } else {
+                    displayName = "MODEL"
+                }
+                weeklyScoped = Bucket(percent: percent, resetsAt: resetsAt, label: displayName)
+            default:
+                break
+            }
+        }
+
+        if session == nil && weeklyAll == nil { return nil }
+        return UsageSnapshot(session: session, weeklyScoped: weeklyScoped, weeklyAll: weeklyAll, spend: spend,
+                             weekByProduct: weekByProduct)
+    }
+
+    /// `extra_usage` amounts are in the currency's minor units (cents for USD).
+    ///
+    /// WHY `is_enabled` is ignored: it turns false once credits can't pay for requests,
+    /// which is when a capped-out budget most needs to show.
+    private static func parseExtraUsage(_ raw: Any?) -> Spend? {
+        guard let obj = raw as? [String: Any],
+              let limit = (obj["monthly_limit"] as? NSNumber)?.intValue, limit > 0,
+              let used = (obj["used_credits"] as? NSNumber)?.doubleValue
+        else { return nil }
+        let currency = obj["currency"] as? String ?? "USD"
+        let formatter = NumberFormatter()
+        formatter.numberStyle = .currency
+        formatter.currencyCode = currency
+        return Spend(usedMinor: Int(used.rounded()), limitMinor: limit, currency: currency,
+                     exponent: formatter.maximumFractionDigits)
     }
 
     /// `seven_day_breakdown.rows[]`; rows without a name or percent are skipped, not fatal:

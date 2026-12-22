@@ -1870,7 +1870,7 @@ func testBudgetRemaining() {
 
 func testFailureWording() {
     expect(isTransientFailure("network") && isTransientFailure("http_5xx"), "wording: network and 5xx are transient")
-    expect(!isTransientFailure("http_401") && !isTransientFailure("bad_shape") && !isTransientFailure("no_cookie"),
+    expect(!isTransientFailure("http_401") && !isTransientFailure("bad_shape"),
            "wording: auth and parse failures are not transient")
     expectEqual(codexLimitFailureText("http_401").severity, .error, "wording: expired Codex sign-in is an error")
     expectEqual(codexLimitFailureText("no_token").title, "Codex not signed in", "wording: missing token")
@@ -1902,9 +1902,9 @@ func testIssuesCard() {
     expectEqual(card.title, "2 issues", "issues card: title counts the issues")
     expectEqual(card.blocks, [
         .callout(UsageCallout(text: "Cookie rejected or expired",
-                              detail: "Paste a fresh one from claude.ai · since 2h ago", severity: .critical)),
+                              detail: "Paste a fresh one from claude.ai", severity: .critical, age: "since 2h ago")),
         .callout(UsageCallout(text: "Prices last updated 4 days ago", detail: nil, severity: .warning)),
-    ], "issues card: one callout per issue, errors critical, age appended")
+    ], "issues card: one callout per issue, errors critical, age beside the title")
     expectEqual(issuesCard([issues[1]], now: now)?.title, "1 issue", "issues card: singular title")
 }
 
@@ -2257,6 +2257,234 @@ testAggregateClaudeUsage()
 testClaudeUsageCardExtras()
 testCollapsibleSections()
 testPaceTooltip()
+
+// MARK: - Claude Code CLI
+
+/// `claude -p /usage` stream-json around a `usage_report.rate_limits` value.
+func cliUsageOutput(_ rateLimits: String) -> String {
+    """
+    {"type":"system","subtype":"init"}
+    {"type":"assistant","usage_report":{"session":{},"rate_limits":\(rateLimits)}}
+    {"type":"result","subtype":"success","is_error":false}
+    """
+}
+
+/// Rows returned for a Max plan, 2026-12-22, with extra usage switched off.
+let cliSubscriptionLimits = """
+{"limits":[{"kind":"session","percent":7,"resets_at":"2026-12-22T21:20:00+00:00"},{"kind":"weekly_all","percent":4,"resets_at":"2026-12-25T14:00:00+00:00"},{"kind":"weekly_scoped","percent":0,"resets_at":"2026-12-25T14:00:00+00:00","scope":{"model":{"display_name":"Fable"}}}],"extra_usage":{"is_enabled":false,"monthly_limit":null,"used_credits":null,"utilization":null}}
+"""
+
+/// Returned for a usage-based Enterprise seat, 2026-12-22.
+let cliEnterpriseLimits = """
+{"limits":[],"extra_usage":{"is_enabled":true,"monthly_limit":100000,"used_credits":22675,"utilization":22.675,"currency":"USD"}}
+"""
+
+/// Signed out, `/usage` still succeeds: a session cost text and no report.
+let cliSignedOutOutput = """
+{"type":"system","subtype":"init"}
+{"type":"assistant","message":{"content":[{"type":"text","text":"Estimated cost:        $0.0000"}]}}
+{"type":"result","subtype":"success","is_error":false}
+"""
+
+func testClaudeCLIUsageOutput() {
+    func parse(_ limits: String) -> ClaudeCLIUsage {
+        parseClaudeUsageOutput(Data(cliUsageOutput(limits).utf8))
+    }
+
+    guard case .snapshot(let plan) = parse(cliSubscriptionLimits) else {
+        expect(false, "cli parse: subscription report should parse")
+        return
+    }
+    expectEqual(plan.session?.percent, 7, "cli parse: session")
+    expectEqual(plan.weeklyAll?.percent, 4, "cli parse: weekly")
+    expectEqual(plan.weeklyScoped?.label, "FABLE", "cli parse: model-scoped week")
+    expectEqual(plan.session?.resetsAt, parseResetDate("2026-12-22T21:20:00+00:00"), "cli parse: session reset")
+    expect(plan.spendOnly == nil, "cli parse: a plan with limits never shows a budget instead")
+
+    guard case .snapshot(let enterprise) = parse(cliEnterpriseLimits) else {
+        expect(false, "cli parse: usage-based report should parse")
+        return
+    }
+    expectEqual(enterprise.spendOnly,
+                Spend(usedMinor: 22_675, limitMinor: 100_000, currency: "USD", exponent: 2),
+                "cli parse: monthly budget from extra_usage")
+
+    let capped = cliEnterpriseLimits.replacingOccurrences(of: "\"is_enabled\":true", with: "\"is_enabled\":false")
+        .replacingOccurrences(of: "22675,", with: "100000,")
+    guard case .snapshot(let reached) = parse(capped) else {
+        expect(false, "cli parse: a used-up budget still parses")
+        return
+    }
+    expectEqual(reached.spendOnly?.percent, 100, "cli parse: a used-up budget shows 100%")
+
+    let yen = #"{"limits":[],"extra_usage":{"monthly_limit":50000,"used_credits":1200,"currency":"JPY"}}"#
+    guard case .snapshot(let jpy) = parse(yen) else {
+        expect(false, "cli parse: non-USD budget parses")
+        return
+    }
+    expectEqual(jpy.spendOnly?.amount(50_000), 50_000, "cli parse: yen has no minor units")
+
+    expectEqual(parseClaudeUsageOutput(Data(cliSignedOutOutput.utf8)), .noReport, "cli parse: signed out")
+    expectEqual(parseClaudeUsageOutput(Data()), .noReport, "cli parse: empty output")
+    expectEqual(parse("null"), .unavailable, "cli parse: usage could not be fetched")
+    expectEqual(parse(#"{"limits":null}"#), .unavailable, "cli parse: no rows to report")
+    expectEqual(parse(#"{"limits":[],"extra_usage":{"is_enabled":true,"monthly_limit":null,"used_credits":10}}"#),
+                .noLimits, "cli parse: no limits and no cap")
+    expectEqual(parse(#"{"limits":[{"kind":"renamed","percent":3}]}"#), .badShape, "cli parse: unknown rows")
+}
+
+func testClaudeCLILocation() {
+    let home = "/Users/x"
+    func locate(_ executables: Set<String>, _ environment: [String: String] = [:]) -> String? {
+        locateClaudeCLI(environment: environment, home: home, isExecutable: { executables.contains($0) })
+    }
+    expectEqual(locate(["/Users/x/.local/bin/claude", "/opt/homebrew/bin/claude"]),
+                "/Users/x/.local/bin/claude", "locate: native install wins")
+    expectEqual(locate(["/custom/bin/claude"], ["PATH": "/usr/bin:/custom/bin"]),
+                "/custom/bin/claude", "locate: falls back to PATH")
+    expect(locate([]) == nil, "locate: not installed")
+    expect(locate(["/opt/homebrew/bin/claude"], ["CLUSAGE_CLAUDE_PATH": "/nowhere/claude"]) == nil,
+           "locate: the override replaces the search")
+
+    let environment = claudeCLIEnvironment(
+        ["PATH": "/usr/bin", "CLAUDE_CODE_OAUTH_TOKEN": "t", "ANTHROPIC_API_KEY": "k",
+         "CLAUDE_CONFIG_DIR": "/cfg", "HOME": home],
+        cliPath: "/Users/x/.nvm/versions/node/v22/bin/claude")
+    expect(environment["CLAUDE_CODE_OAUTH_TOKEN"] == nil, "environment: token override removed")
+    expect(environment["ANTHROPIC_API_KEY"] == nil, "environment: API key removed")
+    expectEqual(environment["CLAUDE_CONFIG_DIR"], "/cfg", "environment: profile kept")
+    expectEqual(environment["PATH"],
+                "/Users/x/.nvm/versions/node/v22/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin",
+                "environment: node beside claude is found first")
+}
+
+func testClaudeCLIFailureWording() {
+    expectEqual(claudeFailureText("cli_signed_out").title, "Claude Code not signed in", "wording: signed out")
+    expectEqual(claudeFailureText("cli_missing").title, "Claude Code not installed", "wording: not installed")
+    expectEqual(claudeFailureText("http_401").title, "Session cookie expired", "wording: expired cookie")
+    expect(isTransientFailure("cli_failed") && isTransientFailure("cli_unavailable"),
+           "wording: temporary CLI failures wait for a repeat")
+    expect(!isTransientFailure("cli_signed_out") && !isTransientFailure("cli_missing"),
+           "wording: sign-in and install problems show at once")
+}
+
+/// Runs the real fetch against a fake `claude` executable.
+func testClaudeCLIFetch() async {
+    let files = FileManager.default
+    let directory = files.temporaryDirectory.appendingPathComponent("clusage-fake-\(UUID().uuidString)")
+    try! files.createDirectory(at: directory, withIntermediateDirectories: true)
+    defer { try? files.removeItem(at: directory) }
+    let claude = directory.appendingPathComponent("claude")
+    // Like the real CLI with a setup-token in the environment: no plan usage.
+    try! """
+    #!/bin/sh
+    here=$(dirname "$0")
+    if [ "$1 $2" = "auth status" ]; then cat "$here/auth.json"; exit 0; fi
+    if [ -n "$CLAUDE_CODE_OAUTH_TOKEN" ]; then exit 3; fi
+    if [ -f "$here/hang" ]; then exec sleep 20; fi
+    cat "$here/usage.jsonl"
+    exit $(cat "$here/exit")
+    """.write(to: claude, atomically: true, encoding: .utf8)
+    try! files.setAttributes([.posixPermissions: 0o755], ofItemAtPath: claude.path)
+
+    func fetch(usage: String, loggedIn: Bool = true, exit: Int = 0, timeout: TimeInterval = 10) async -> FetchState {
+        try! usage.write(to: directory.appendingPathComponent("usage.jsonl"), atomically: true, encoding: .utf8)
+        try! "{\n  \"loggedIn\": \(loggedIn)\n}".write(to: directory.appendingPathComponent("auth.json"),
+                                                       atomically: true, encoding: .utf8)
+        try! "\(exit)".write(to: directory.appendingPathComponent("exit"), atomically: true, encoding: .utf8)
+        return await fetchClaudeCLIUsage(
+            cliPath: claude.path,
+            environment: ["PATH": "/usr/bin:/bin", "CLAUDE_CODE_OAUTH_TOKEN": "setup-token"],
+            home: directory.path, timeout: timeout)
+    }
+    func reason(_ state: FetchState) -> String? {
+        if case .degraded(let reason, _) = state { return reason }
+        return nil
+    }
+    func updatedAt(_ state: FetchState) -> Date? {
+        if case .ok(_, let at) = state { return at }
+        return nil
+    }
+    func writeCache(age: TimeInterval) {
+        let milliseconds = Int((Date().timeIntervalSince1970 - age) * 1000)
+        try! "{\"cachedUsageUtilization\":{\"fetchedAtMs\":\(milliseconds)}}"
+            .write(to: directory.appendingPathComponent(".claude.json"), atomically: true, encoding: .utf8)
+    }
+
+    let plan = cliUsageOutput(cliSubscriptionLimits)
+    let age = { (state: FetchState) -> TimeInterval in Date().timeIntervalSince(updatedAt(state) ?? .distantPast) }
+    var state = await fetch(usage: plan)
+    if case .ok(let snapshot, _) = state {
+        expectEqual(snapshot.session?.percent, 7, "cli fetch: usage read despite a token override")
+    } else {
+        expect(false, "cli fetch: expected usage, got \(state)")
+    }
+    expect(age(state) < 30, "cli fetch: fresh without a cache file")
+
+    writeCache(age: 1800)
+    state = await fetch(usage: plan)
+    expect(abs(age(state) - 1800) < 30, "cli fetch: a saved reading keeps the time it was fetched")
+
+    writeCache(age: 7200)
+    state = await fetch(usage: plan)
+    expect(age(state) < 30, "cli fetch: a cache too old to be the source is ignored")
+
+    state = await fetch(usage: cliSignedOutOutput, loggedIn: false)
+    expectEqual(reason(state), "cli_signed_out", "cli fetch: signed out")
+    state = await fetch(usage: cliSignedOutOutput)
+    expectEqual(reason(state), "cli_no_usage", "cli fetch: signed in without plan usage")
+    state = await fetch(usage: "", exit: 1)
+    expectEqual(reason(state), "cli_failed", "cli fetch: the command failed")
+
+    try! Data().write(to: directory.appendingPathComponent("hang"))
+    let started = Date()
+    state = await fetch(usage: plan, timeout: 0.5)
+    expectEqual(reason(state), "cli_failed", "cli fetch: a hung command times out")
+    expect(Date().timeIntervalSince(started) < 10, "cli fetch: the timeout ends the wait")
+}
+
+func testClaudeUsageSource() async {
+    let snapshot = UsageSnapshot(session: Bucket(percent: 1, resetsAt: nil, label: "5H"),
+                                 weeklyScoped: nil, weeklyAll: nil)
+    let viaCLI = FetchState.ok(snapshot, updatedAt: Date(timeIntervalSince1970: 1))
+    let viaCookie = FetchState.ok(snapshot, updatedAt: Date(timeIntervalSince1970: 2))
+    func failed(_ reason: String) -> FetchState {
+        .degraded(reason: reason, updatedAt: Date(timeIntervalSince1970: 3))
+    }
+    func resolve(installed: Bool = true, hasCookie: Bool = true,
+                 cli: FetchState, cookie: FetchState) async -> FetchState {
+        await resolveClaudeUsage(cliPath: installed ? "/bin/claude" : nil, cookie: hasCookie ? "c" : nil,
+                                 viaCLI: { _ in cli }, viaCookie: { _ in cookie })
+    }
+    func reason(_ state: FetchState) -> String? {
+        if case .degraded(let reason, _) = state { return reason }
+        return nil
+    }
+
+    var state = await resolve(cli: viaCLI, cookie: viaCookie)
+    expectEqual(state, viaCLI, "source: Claude Code is the default when installed")
+    state = await resolve(installed: false, cli: viaCLI, cookie: viaCookie)
+    expectEqual(state, viaCookie, "source: the cookie without Claude Code")
+    state = await resolve(installed: false, cli: viaCLI, cookie: failed("http_401"))
+    expectEqual(state, failed("http_401"), "source: an expired cookie without Claude Code")
+    for failure in ["cli_signed_out", "cli_no_usage", "cli_unavailable", "cli_failed", "bad_shape"] {
+        state = await resolve(cli: failed(failure), cookie: viaCookie)
+        expectEqual(state, viaCookie, "source: falls back to the cookie on \(failure)")
+        state = await resolve(cli: failed(failure), cookie: failed("http_401"))
+        expectEqual(state, failed(failure), "source: \(failure) is reported over an expired cookie")
+    }
+    state = await resolve(hasCookie: false, cli: failed("cli_signed_out"), cookie: viaCookie)
+    expectEqual(state, failed("cli_signed_out"), "source: no cookie to fall back to")
+    state = await resolve(installed: false, hasCookie: false, cli: viaCLI, cookie: viaCookie)
+    expectEqual(reason(state), "cli_missing", "source: nothing to read from")
+}
+
+// Called here, not with the calls above: main.swift initializes the CLI fixtures in order.
+testClaudeCLIUsageOutput()
+testClaudeCLILocation()
+testClaudeCLIFailureWording()
+await testClaudeCLIFetch()
+await testClaudeUsageSource()
 
 if failures == 0 {
     print("OK — all tests passed")

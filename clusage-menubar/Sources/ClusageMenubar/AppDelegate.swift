@@ -5,7 +5,7 @@
 /// (menuNeedsUpdate delegate) so the dropdown always shows fresh data: one drawn
 /// card per provider (MenuCardView, fed by ClusageCore.UsageCard), then actions.
 ///
-/// Five refresh lanes share one cadence: the claude.ai limit fetch (UsageFetcher),
+/// Five refresh lanes share one cadence: the Claude usage fetch (UsageFetcher),
 /// the Claude Code log scan (ClaudeScanner), the Codex local session-log scan
 /// (CodexScanner), the ChatGPT monthly spend-control fetch (CodexPlanFetcher), and
 /// the LiteLLM price book (PricingStore: at most one successful download per 24
@@ -87,10 +87,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
         // Initial fetch — menu bar shows "–" until the first response arrives.
         refreshAll()
-        // First run: no cookie stored → open the paste dialog once, after launch settles.
+        // First run with no way to read usage (no Claude Code, no cookie) → open the paste
+        // dialog once, after launch settles.
         // WHY DispatchQueue.main.async: gives AppKit time to finish setting up the status
         // item before we show an alert; calling runModal() during launch can hang the app.
-        if CookieStore.load() == nil && statusView.visibility.claude {
+        if CookieStore.load() == nil && claudeCLIPath == nil && statusView.visibility.claude {
             DispatchQueue.main.async { self.promptForCookie() }
         }
     }
@@ -171,7 +172,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     /// Kick the lanes for visible providers only. A hidden provider costs
-    /// nothing: no claude.ai request, and no filesystem scan (the expensive one).
+    /// nothing: no Claude usage check, and no filesystem scan (the expensive one).
     /// Re-enabling a provider refreshes it immediately, so the pause is invisible.
     ///
     /// The Codex lanes also require an actual install. Without that gate, a Mac
@@ -819,6 +820,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     // MARK: Cookie
 
+    private var claudeCLIPath: String? {
+        locateClaudeCLI(environment: ProcessInfo.processInfo.environment, home: NSHomeDirectory())
+    }
+
     private func addSetCookieItem(to menu: NSMenu) {
         let item = NSMenuItem(title: "Set Session Cookie…", action: #selector(promptForCookie as () -> Void), keyEquivalent: "")
         item.target = self
@@ -832,7 +837,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         NSApp.activate(ignoringOtherApps: true)
         let alert = NSAlert()
         alert.messageText = "Set Claude session cookie"
-        alert.informativeText = """
+        let note = claudeCLIPath == nil
+            ? "The Claude Code CLI isn't installed. If you install it and sign in, Clusage reads your usage from it and needs no cookie. To use a cookie instead:\n\n"
+            : "Clusage reads your usage from Claude Code. A cookie is used only when that doesn't work.\n\n"
+        alert.informativeText = note + """
             1. Open claude.ai/settings/usage in your browser
             2. Open DevTools (⌘⌥I) → Network tab
             3. Refresh the page, click the "usage" request

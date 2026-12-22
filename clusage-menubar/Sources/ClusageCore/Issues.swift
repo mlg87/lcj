@@ -125,7 +125,7 @@ extension IssueCenter {
 
 /// Whether a fetcher's failure reason is worth retrying before showing anything.
 public func isTransientFailure(_ reason: String) -> Bool {
-    reason == "network" || reason == "http_5xx"
+    ["network", "http_5xx", "cli_unavailable", "cli_failed"].contains(reason)
 }
 
 /// Codex limit-fetch reasons (CodexPlanFetcher's vocabulary) as an issue title and
@@ -167,11 +167,10 @@ public func claudeScanFailureText(_ reason: String) -> (title: String, detail: S
 public func issuesCard(_ issues: [Issue], now: Date) -> UsageCard? {
     guard !issues.isEmpty else { return nil }
     let blocks = issues.map { issue -> UsageCardBlock in
-        var detail = issue.detail
         let ago = relativeAgo(issue.since, now: now)
-        if ago != "just now" { detail = [detail, "since \(ago)"].compactMap { $0 }.joined(separator: " · ") }
-        return .callout(UsageCallout(text: issue.title, detail: detail,
-                                     severity: issue.severity == .error ? .critical : .warning))
+        return .callout(UsageCallout(text: issue.title, detail: issue.detail,
+                                     severity: issue.severity == .error ? .critical : .warning,
+                                     age: ago == "just now" ? nil : "since \(ago)"))
     }
     return UsageCard(provider: nil, title: issues.count == 1 ? "1 issue" : "\(issues.count) issues",
                      badge: nil, freshness: nil, blocks: blocks)

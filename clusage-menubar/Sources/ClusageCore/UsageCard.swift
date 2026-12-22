@@ -152,11 +152,14 @@ public struct UsageCallout: Equatable, Sendable {
     public let text: String
     public let detail: String?
     public let severity: UsageSeverity
+    /// Right-aligned beside `text` ("since 2h ago").
+    public let age: String?
 
-    public init(text: String, detail: String?, severity: UsageSeverity) {
+    public init(text: String, detail: String?, severity: UsageSeverity, age: String? = nil) {
         self.text = text
         self.detail = detail
         self.severity = severity
+        self.age = age
     }
 }
 
@@ -314,15 +317,38 @@ public func menuBarWeeklyPace(_ bucket: Bucket?, now: Date) -> UsageStatusText {
     }
 }
 
-/// Degraded-fetch reasons (UsageFetcher's vocabulary) as a headline + next step.
-public func claudeFailureText(_ reason: String) -> (title: String, detail: String?) {
+/// Degraded-fetch reasons (UsageFetcher's vocabulary) as a headline + how to fix it.
+/// The cookie reasons only surface when Claude Code is not installed (see
+/// `resolveClaudeUsage`), so an expired cookie can suggest installing it.
+public func claudeFailureText(_ reason: String) -> (title: String, detail: String) {
     switch reason {
-    case "no_cookie": return ("No session cookie", "Choose Settings → Set Session Cookie…")
-    case "no_org_id": return ("Org ID not found", "Re-copy the full cookie from claude.ai")
-    case "http_401":  return ("Cookie rejected or expired", "Paste a fresh one from claude.ai")
-    case "network":   return ("Network error", "Retrying on the next refresh")
-    case "http_5xx":  return ("Anthropic API error", "Retrying on the next refresh")
-    default:          return ("Unexpected API response", "The usage endpoint may have changed")
+    case "cli_missing":
+        return ("Claude Code not installed",
+                "Install the Claude Code CLI, or paste a cookie in Settings → Set Session Cookie…")
+    case "cli_signed_out":
+        return ("Claude Code not signed in", "Sign in to Claude Code in the terminal, then choose Refresh Now.")
+    case "cli_no_usage":
+        return ("Claude Code reported no usage",
+                "Run “claude update” in the terminal. If that doesn’t help, paste a cookie in Settings → Set Session Cookie…")
+    case "cli_unavailable":
+        return ("Couldn’t get Claude usage",
+                "Clusage will try again at the next refresh. To check now, choose Open Claude Usage below.")
+    case "cli_failed":
+        return ("Claude Code didn’t respond",
+                "If this continues, run “claude -p /usage” in the terminal to see the error.")
+    case "no_org_id":
+        return ("Session cookie is incomplete",
+                "Copy the whole Cookie value again, then paste it in Settings → Set Session Cookie…")
+    case "http_401":
+        return ("Session cookie expired",
+                "Paste a new one in Settings → Set Session Cookie…, or install the Claude Code CLI to stop needing one.")
+    case "network":
+        return ("Can’t reach claude.ai",
+                "Check your internet connection. Clusage will try again at the next refresh.")
+    case "http_5xx":
+        return ("claude.ai returned an error", "Nothing to fix here. Clusage will try again at the next refresh.")
+    default:
+        return ("Unrecognized usage data", "Its format may have changed. Choose Check for Updates… below.")
     }
 }
 
