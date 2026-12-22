@@ -112,7 +112,8 @@ problem is active:
   cookie, Codex sign-in expired, no prices at all).
 - **Two failures in a row** — network errors, timeouts and server (5xx) errors
   raise a problem only on the second consecutive failed refresh, so one dropped
-  request after sleep does not light the badge. Failures you have to act on
+  request after sleep does not light the badge. After the first such failure the
+  last limit reading stays on screen. Failures you have to act on
   (rejected cookie, missing token, an unrecognised response) show at once. A
   successful refresh clears the problem.
 - **Prices** — cached prices are used silently for up to 3 days if the download
@@ -172,7 +173,7 @@ Each turn's `last_token_usage` (the per-turn delta) is priced at the **standard
 API tier** using live prices from [LiteLLM](https://github.com/BerriAI/litellm)'s
 `model_prices_and_context_window.json`: uncached input at the input rate, cached
 input at the cache-read rate, output at the output rate, and a request whose
-input is over a model's long-context threshold (for example 272K tokens) at that
+prompt is over a model's long-context threshold (for example 272K tokens) at that
 tier's rates. Model attribution comes from each session's `turn_context` lines
 (falling back to `session_meta.base_instructions.provenance.model` for ambient
 Codex Desktop sessions). Treat the numbers as API-equivalent estimates, not a
@@ -404,7 +405,7 @@ so they will not match your bill or the spend meter.
 
 - **Where:** `$CLUSAGE_CLAUDE_HOME/projects`, else `$CLAUDE_CONFIG_DIR/projects`,
   else `~/.claude/projects`; every `.jsonl` below it, including subagent (sidechain)
-  logs, which are billed.
+  logs, which are billed and count toward their parent session.
 - **What is counted:** any log line that carries `message.usage` and a timestamp, not
   only assistant messages (input, output,
   cache-read and cache-creation tokens), timestamped by the line's `timestamp` and
@@ -412,8 +413,8 @@ so they will not match your bill or the spend meter.
   lines are merged by message id + request id (the copy with the most output tokens
   wins) before summing; a message repeated in two files is counted once.
 - **Pricing:** the same LiteLLM price book as Codex. Cache reads bill at the
-  cache-read rate and are added to the input when judging a model's long-context
-  tier; cache writes bill at the 5-minute rate (`ephemeral_5m_input_tokens`) or the
+  cache-read rate; cache reads and writes both count toward a model's long-context
+  threshold. Cache writes bill at the 5-minute rate (`ephemeral_5m_input_tokens`) or the
   1-hour rate (`ephemeral_1h_input_tokens`), and a log that only gives the flat
   `cache_creation_input_tokens` total is priced at the 5-minute rate. A model with
   no price is handled exactly as for Codex (no cost, lower-bound totals, a note).
@@ -503,8 +504,8 @@ Menu Bar** entries are greyed out, since there is nothing to switch between.
 control, so the gauge falls back to the monthly budget barometer. If your workspace
 does have spend controls, make sure the Codex CLI is signed in (`~/.codex/auth.json`);
 the Codex card says which case you're in: a **Monthly credits** (or **Monthly spend**, for a
-dollar limit) meter for a real limit, a **Monthly budget · personal target** meter plus a
-sign-in note otherwise.
+dollar limit) meter for a real limit, a **Monthly budget · personal target** meter
+otherwise, with a problem in the Issues section if the limit fetch failed.
 
 **Launch at Login doesn't work** — `SMAppService` requires the app to be in a stable
 location (e.g. `/Applications`). It won't work when run via `swift run` or directly

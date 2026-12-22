@@ -1098,6 +1098,12 @@ final class StatusBarView: NSView {
             monthPercent = budgetFillPercent(monthCost: mtd, budget: codexBudget)
             monthColor = color(for: budgetBand(monthCost: mtd, budget: codexBudget))
             monthReset = nil
+        } else if let s = codexSummary, !codexShowsDollars {
+            // Token counts need no prices; only the budget gauge does.
+            month = formatTokens(s.monthToDateTotal)
+            monthPercent = 0
+            monthColor = .labelColor
+            monthReset = nil
         } else {
             month = "–"
             monthPercent = 0

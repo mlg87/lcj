@@ -58,8 +58,8 @@ public struct ClaudeTurn: Equatable, Sendable, Codable {
     }
 }
 
-/// Aggregated Claude usage: the same shape as Codex's. `sessionsToday` counts log
-/// files active today and `limitStatus` is always nil.
+/// Aggregated Claude usage: the same shape as Codex's. `sessionsToday` counts
+/// sessions active today (see `claudeSessionKey`) and `limitStatus` is always nil.
 public typealias ClaudeSummary = CodexSummary
 
 // MARK: - Line parsing
@@ -132,10 +132,8 @@ public func parseClaudeLog(_ text: String) -> [ClaudeTurn] {
 ///
 /// `requestCost` takes `input` as the whole prompt including cached tokens (the
 /// Codex convention) but Claude's `input_tokens` excludes cache reads, so the
-/// reads are added in. The above-N tier is therefore judged on input plus cache
-/// reads, which is how Anthropic counts the long-context threshold (it also counts
-/// cache writes, which `requestCost` cannot see; the difference only matters for a
-/// request that straddles the threshold).
+/// reads are added in. With the cache writes `requestCost` adds itself, the
+/// above-N tier is judged on the same total Anthropic uses.
 public func costOfClaudeTurn(_ t: ClaudeTurn, priceBook: PriceBook?) -> Double? {
     guard let p = priceBook?.price(forModel: t.model) else { return nil }
     return requestCost(p, input: t.inputTokens + t.cacheReadTokens, cachedInput: t.cacheReadTokens,
@@ -144,6 +142,14 @@ public func costOfClaudeTurn(_ t: ClaudeTurn, priceBook: PriceBook?) -> Double? 
 }
 
 // MARK: - Aggregation
+
+/// The session a log file belongs to. Subagents write their own files under
+/// `<session>/subagents/`, next to the parent's `<session>.jsonl`.
+public func claudeSessionKey(logPath: String) -> String {
+    let directory = (logPath as NSString).deletingLastPathComponent as NSString
+    guard directory.lastPathComponent == "subagents" else { return logPath }
+    return directory.deletingLastPathComponent + ".jsonl"
+}
 
 /// Aggregate turns (grouped per log file) into today / 7-day / 30-day / month
 /// totals with API-equivalent dollar estimates, exactly as Codex does.
@@ -167,7 +173,7 @@ public func aggregateClaudeUsage(
             guard let key = turn.key else { return true }
             return seen.insert(key).inserted
         }
-        if !turns.isEmpty { unique[path] = turns }
+        if !turns.isEmpty { unique[claudeSessionKey(logPath: path), default: []] += turns }
     }
     return aggregateUsage(
         eventsBySession: unique,
