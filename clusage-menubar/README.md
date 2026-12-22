@@ -3,8 +3,8 @@
 <img src="assets/menubar-screenshot.png" alt="Clusage in the menu bar: 5H session gauge with reset time on the left, WK and F (Fable) weekly gauges on the right" width="654">
 
 A Stats-style macOS menu bar app showing your Claude Code usage as a compact
-two-column grid of mini progress bars, authenticated by your claude.ai session
-cookie — paste it once, no keychain access, no API key setup.
+two-column grid of mini progress bars. With Claude Code installed and signed in it
+needs no setup; otherwise paste your claude.ai session cookie once. No API key.
 
 **Left column:** 5-hour session gauge · `RESETS` time for that window (12 or 24h, follows your system setting)  
 **Right column:** `WK` weekly usage across all models · `F` Fable weekly usage  
@@ -97,7 +97,7 @@ One drawn card per visible provider, laid out the way dedicated usage trackers
 
 ### Problems and warnings
 
-Every data source (the claude.ai usage fetch, the Codex limit fetch, the Codex and
+Every data source (the Claude usage fetch, the Codex limit fetch, the Codex and
 Claude log scans and the price download) reports its failures to one place. While any
 problem is active:
 
@@ -109,8 +109,8 @@ problem is active:
 - **Warning** means degraded but still showing last-good data or estimates (a
   failed Codex limit fetch falls back to your personal budget when prices are
   available; prices more than 3
-  days old). **Error** means nothing usable to show (claude.ai rejected the
-  cookie, Codex sign-in expired, no prices at all).
+  days old). **Error** means nothing usable to show (Claude Code signed out or not
+  installed, claude.ai rejected the cookie, Codex sign-in expired, no prices at all).
 - **Two failures in a row** — network errors, timeouts and server (5xx) errors
   raise a problem only on the second consecutive failed refresh, so one dropped
   request after sleep does not light the badge. After the first such failure the
@@ -166,7 +166,7 @@ to drop it from the menu bar and the dropdown. One must stay visible: the last
 checked provider is drawn greyed out, so the rule is apparent instead of a click
 that does nothing. With no Codex install detected both entries are greyed out,
 since hiding Claude would leave a bar of dashes and the Codex entry promises a
-column that can't appear. A hidden provider costs nothing — no claude.ai request
+column that can't appear. A hidden provider costs nothing — no Claude usage check
 and no session-log scan — and is refreshed the moment you turn it back on.
 
 ### How Codex costs are estimated
@@ -227,9 +227,10 @@ Downloads the latest release, installs to `/Applications` (or `~/Applications`
 for non-admin users), and launches it — **no Gatekeeper prompts**: releases are
 signed with a Developer ID and notarized by Apple.
 
-On first launch a dialog explains how to copy your session cookie from claude.ai
-(Settings → Usage → DevTools → Network → `usage` request → `Cookie` request header).
-Paste and Save; the usage bars appear within a few seconds.
+If Claude Code is installed and signed in, the usage bars appear within a few seconds
+(see [Where Claude usage comes from](#where-claude-usage-comes-from)). Without it, a
+dialog explains how to copy your session cookie from claude.ai (Settings → Usage →
+DevTools → Network → `usage` request → `Cookie` request header). Paste and Save.
 
 ### Homebrew
 
@@ -244,8 +245,8 @@ The cask declares `auto_updates`, so `brew upgrade` leaves updates to the app it
 
 1. Download `ClusageMenubar-X.Y.Z.dmg` from [Releases](../../releases).
 2. Open the DMG, drag **ClusageMenubar** to Applications.
-3. Launch it and follow the cookie dialog as above. The DMG is notarized, so
-   Gatekeeper opens it without an Open Anyway step.
+3. Launch it; setup is as above. The DMG is notarized, so Gatekeeper opens it
+   without an Open Anyway step.
 
 ### Updates
 
@@ -281,6 +282,8 @@ response has no 5-hour session limit, the display is built around the week; when
 **Dropdown** — no **Session** meter. The weekly meters are unchanged, and a
 **This week by product** block shows each product's share of the week's usage
 (`Claude Code 100%`), from claude.ai's own breakdown. Products at 0% are left out.
+Claude Code does not report this breakdown, so it appears only when usage comes from
+the session cookie.
 
 **Menu bar** — the 5-hour cells are replaced by a weekly pace verdict: `9% reserve`,
 `on pace`, `out in 2d8h` (amber), `14% over pace` (amber) or `limit hit` (red). The
@@ -367,9 +370,34 @@ verdicts count only the days you work.
 
 ---
 
-## How auth works
+## Where Claude usage comes from
 
-Clusage uses your **pasted claude.ai session cookie** — no Keychain access, no API key.
+Clusage reads usage from the Claude Code CLI when it is installed, and falls back to
+the session cookie when it is not, or when it fails:
+
+- **Claude Code** — Clusage runs
+  `claude -p /usage --safe-mode --no-session-persistence --output-format stream-json`.
+  Claude Code answers it itself (no model request, no cost) with its own saved login;
+  Clusage never reads or stores that login. Both plan limits and a usage-based monthly
+  budget (the report's `extra_usage`) come through. To sign in, run `claude` and use `/login`.
+  The check runs without your `CLAUDE_CODE_OAUTH_TOKEN`, `ANTHROPIC_API_KEY`,
+  `ANTHROPIC_AUTH_TOKEN`, `ANTHROPIC_BASE_URL` and Bedrock/Vertex/Foundry variables, which
+  would point it away from that login. Variables set in `~/.claude/settings.json` are applied
+  by Claude Code itself and are not removed.
+- **Session cookie** — the claude.ai cookie pasted in **Settings → Set Session Cookie…**.
+
+If neither works, the problem says what to fix: Claude Code not installed, Claude Code
+not signed in, or session cookie expired. With Claude Code installed, its own problem is
+the one shown. Claude Desktop alone does not count as an install.
+
+Clusage looks for `claude` in `~/.local/bin`, `/opt/homebrew/bin`, `/usr/local/bin`,
+`~/.claude/local`, the npm, Volta, Bun, mise, asdf and nvm locations, then `PATH`; set
+`CLUSAGE_CLAUDE_PATH` to use another one.
+
+The **Updated** time is when Claude Code last received the numbers: if Anthropic
+rate-limits the request, it reports a saved reading up to an hour old.
+
+### Session cookie
 
 Resolution order:
 1. **`CLUSAGE_COOKIE` environment variable** — overrides the stored value (tests/CI).
@@ -382,14 +410,15 @@ anywhere but `claude.ai`.
 
 ### Compliance / gray-area disclaimer
 
-The usage data comes from `GET https://claude.ai/api/organizations/<orgId>/usage` — the
+The session cookie reads `GET https://claude.ai/api/organizations/<orgId>/usage` — the
 same internal API the claude.ai usage page calls. This is an **undocumented, internal
 endpoint** and may change or disappear without notice. Clusage degrades gracefully
 (shows "–" bars) whenever it becomes unavailable. Usage-based orgs get a `spend`
 object (monthly budget) in place of the 5-hour/weekly buckets. Use is at your own discretion.
 
 **Hosts contacted.**
-`claude.ai` (usage), `chatgpt.com` (Codex monthly limit, only when Codex is installed
+`claude.ai` (usage, only when the session cookie is used; Claude Code makes its own
+requests to Anthropic), `chatgpt.com` (Codex monthly limit, only when Codex is installed
 and visible) and `raw.githubusercontent.com` (one `GET` of LiteLLM's public price file,
 at most one successful download per 24 hours and a failed download retried at most
 hourly, only while Codex or Claude cost extras are shown; it carries no cookie, token
@@ -451,11 +480,12 @@ make dmg      # app + ./create_dmg.sh — DMG in clusage-menubar/
 | `CLUSAGE_TARBALL` | *(unset)* | `install.sh`: path to a local `ClusageMenubar-*.tar.gz`; skips the download (script testing). |
 | `SKIP_DMG_LAYOUT` | *(unset)* | Set to any value to skip the Finder AppleScript icon-layout step (used on headless CI). |
 | `CLUSAGE_COOKIE` | *(unset)* | Overrides the stored session cookie at runtime (tests/CI). |
+| `CLUSAGE_CLAUDE_PATH` | *(unset)* | The `claude` executable to use instead of searching; a path that does not exist behaves as "not installed". |
 | `CLUSAGE_CODEX_HOME` | `~/.codex` | Codex home to scan (`sessions/`, `archived_sessions/`, `auth.json`); point at a fixture tree for tests. |
 | `CLUSAGE_CLAUDE_HOME` | *(unset)* | Claude home to scan (`projects/`); overrides `CLAUDE_CONFIG_DIR`. Point at a fixture tree for tests. |
 | `CLAUDE_CONFIG_DIR` | `~/.claude` | Claude Code's own config-directory override; its `projects/` folder is scanned for the Claude cost extras. Only the logs on this Mac are counted. |
 | `CLUSAGE_CHATGPT_TOKEN` | *(unset)* | Overrides the Bearer token read from `~/.codex/auth.json` for the monthly-limit fetch (tests/CI). |
-| `CLUSAGE_USAGE_FIXTURE` | *(unset)* | Path to a saved usage response body that is parsed instead of calling claude.ai, re-read on every refresh (draw a plan shape your account does not have). |
+| `CLUSAGE_USAGE_FIXTURE` | *(unset)* | Path to a saved usage response body that is parsed instead of fetching, re-read on every refresh (draw a plan shape your account does not have). |
 
 ---
 
@@ -488,17 +518,17 @@ read their update feed from `releases/latest/download/appcast.xml`.
 
 ## Troubleshooting
 
-**No session cookie set** — use **Settings → Set Session Cookie…** in the menu bar dropdown.
-Follow the in-app instructions to copy the `Cookie` header from DevTools on
-claude.ai/settings/usage and paste it into the dialog.
+**Claude Code not installed** — Clusage found no `claude` executable and no cookie is
+saved. Install the Claude Code CLI (set `CLUSAGE_CLAUDE_PATH` if it is in an unusual
+place), or use **Settings → Set Session Cookie…** and follow the in-app instructions to
+copy the `Cookie` header from DevTools on claude.ai/settings/usage.
 
-**Cookie rejected or expired** — your session has expired. Log in to claude.ai again,
-then copy a fresh cookie via the same DevTools steps and paste it with
-**Settings → Set Session Cookie…**.
+**Session cookie expired** — claude.ai rejected the saved cookie, which is only used
+without Claude Code. Log in to claude.ai again and paste a fresh cookie the same way, or
+install Claude Code and sign in to stop needing one.
 
-**Unexpected API response** — the usage endpoint returned neither 5-hour/weekly limits
-nor a monthly spend budget, or its format changed. Usage-based orgs need a version with
-[Monthly budgets](#monthly-budgets-usage-based-billing) support.
+**Unrecognized usage data** — the usage reading had neither 5-hour/weekly limits nor a
+monthly spend budget, or its format changed. Choose **Check for Updates…**.
 
 **No Codex column** — the column only appears when `~/.codex/sessions` (or
 `~/.codex/archived_sessions`) exists and **Settings → Show in Menu Bar → Codex** is checked.

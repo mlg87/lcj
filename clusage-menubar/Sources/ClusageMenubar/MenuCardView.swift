@@ -154,7 +154,7 @@ final class MenuCardView: NSView, NSViewToolTipOwner {
         case .sectionHeader:      return sectionTitleH
         case .dailyChart:         return chartH
         case .breakdown(let b):   return sectionTitleH + 4 + CGFloat(b.rows.count) * breakdownRowH
-        case .callout(let c):     return 16 + (c.detail == nil ? 0 : 14)
+        case .callout(let c):     return calloutTitleH(c) + calloutDetailH(c)
         case .note:               return noteH
         }
     }
@@ -487,16 +487,48 @@ final class MenuCardView: NSView, NSViewToolTipOwner {
 
     // MARK: Callout / note
 
+    /// Callouts wrap instead of truncating: a cut-off fix is no help. Measured at the
+    /// card's own width; a menu widened by another item only leaves spare room.
+    private static let calloutTextW = width - leading - trailing - iconIndent
+
+    private static func calloutTitleW(_ c: UsageCallout) -> CGFloat {
+        guard let age = c.age else { return calloutTextW }
+        return calloutTextW - ceil(text(age, smallFont, .secondaryLabelColor).size().width) - 10
+    }
+
+    private static func calloutTitleH(_ c: UsageCallout) -> CGFloat {
+        max(16, wrappedHeight(text(c.text, rowFont, .labelColor), width: calloutTitleW(c)))
+    }
+
+    private static func calloutDetailH(_ c: UsageCallout) -> CGFloat {
+        guard let detail = c.detail else { return 0 }
+        return max(14, wrappedHeight(text(detail, smallFont, .secondaryLabelColor), width: calloutTextW))
+    }
+
+    private static func wrappedHeight(_ str: NSAttributedString, width: CGFloat) -> CGFloat {
+        ceil(str.boundingRect(with: NSSize(width: width, height: .greatestFiniteMagnitude),
+                              options: .usesLineFragmentOrigin).height)
+    }
+
     private func drawCallout(_ c: UsageCallout, y: CGFloat) {
         let text = Self.text(c.text, Self.rowFont, .labelColor)
         let symbol = Self.symbolName(for: c.severity) ?? "info.circle.fill"
         let color = c.severity == .normal ? NSColor.secondaryLabelColor : CardPalette.fill(for: c.severity)
         drawSymbol(symbol, color: color, pointSize: 11, leftEdge: contentLeft, centerY: y + text.size().height / 2)
         let textX = contentLeft + Self.iconIndent
-        Self.drawTruncated(text, x: textX, y: y, maxWidth: contentRight - textX)
+        let titleH = Self.calloutTitleH(c)
+        text.draw(with: NSRect(x: textX, y: y, width: Self.calloutTitleW(c), height: titleH),
+                  options: .usesLineFragmentOrigin)
+        if let age = c.age {
+            let str = Self.text(age, Self.smallFont, .secondaryLabelColor)
+            // Shares the title's baseline.
+            str.draw(at: NSPoint(x: contentRight - str.size().width,
+                                 y: y + Self.rowFont.ascender - Self.smallFont.ascender))
+        }
         if let detail = c.detail {
-            Self.drawTruncated(Self.text(detail, Self.smallFont, .secondaryLabelColor),
-                               x: textX, y: y + 16, maxWidth: contentRight - textX)
+            Self.text(detail, Self.smallFont, .secondaryLabelColor)
+                .draw(with: NSRect(x: textX, y: y + titleH, width: Self.calloutTextW, height: Self.calloutDetailH(c)),
+                      options: .usesLineFragmentOrigin)
         }
     }
 
