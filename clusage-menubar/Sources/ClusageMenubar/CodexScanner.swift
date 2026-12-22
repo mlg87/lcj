@@ -133,8 +133,10 @@ final class CodexScanner: @unchecked Sendable {
 
     // MARK: - Scan
 
-    /// Blocking scan — call off the main thread.
-    func scan(now: Date = Date()) -> CodexScanState {
+    /// Blocking scan — call off the main thread. `priceBook` is applied at
+    /// aggregation time only: the per-file cache holds tokens, never dollars, so
+    /// new prices re-price history with a cheap re-scan instead of a re-parse.
+    func scan(priceBook: PriceBook?, now: Date = Date()) -> CodexScanState {
         loadCacheIfNeeded()
         let fm = FileManager.default
         let roots = Self.sessionRoots().filter { fm.fileExists(atPath: $0.path) }
@@ -188,6 +190,7 @@ final class CodexScanner: @unchecked Sendable {
         let summary = aggregateCodexUsage(
             turnsBySession: turnsBySession,
             limitStatus: newestLimit?.status,
+            priceBook: priceBook,
             now: now)
         return .ok(summary, updatedAt: now)
     }
@@ -201,7 +204,11 @@ final class CodexScanner: @unchecked Sendable {
             return hit.parsed
         }
 
-        let parsed = Self.parseFile(at: url)
+        // A failed read is not cached: it would stand in for "no usage" until the
+        // file changes. Keep the previous entry's data (if any) instead.
+        guard let parsed = Self.parseFile(at: url) else {
+            return hit?.parsed ?? ParsedFile(turns: [], limitStatus: nil, limitStatusAt: nil)
+        }
         lock.lock()
         cache[url.path] = CacheEntry(mtime: mtime, size: size, parsed: parsed)
         cacheDirty = true
@@ -231,12 +238,10 @@ final class CodexScanner: @unchecked Sendable {
     /// under the current (mtime, size) until the file changed again. Now only the
     /// offending line is skipped, which is what the "partially-written last line
     /// is expected and harmless" promise always meant.
-    private static func parseFile(at url: URL) -> ParsedFile {
+    private static func parseFile(at url: URL) -> ParsedFile? {
         // .mappedIfSafe avoids copying hundreds of MB. Safe here because session
         // files are append-only: they grow and are moved, never truncated.
-        guard let data = try? Data(contentsOf: url, options: .mappedIfSafe) else {
-            return ParsedFile(turns: [], limitStatus: nil, limitStatusAt: nil)
-        }
+        guard let data = try? Data(contentsOf: url, options: .mappedIfSafe) else { return nil }
         var turns: [CodexTurn] = []
         var currentModel: String?
         var limitStatus: CodexLimitStatus?
@@ -272,7 +277,7 @@ final class CodexScanner: @unchecked Sendable {
     }
 
     /// Naive UTF-8 substring search over a Data slice.
-    private static func byteSearch(_ haystack: Data, _ needle: [UInt8]) -> Bool {
+    static func byteSearch(_ haystack: Data, _ needle: [UInt8]) -> Bool {
         let n = needle.count
         guard n > 0, haystack.count >= n else { return false }
         return haystack.withUnsafeBytes { raw -> Bool in
