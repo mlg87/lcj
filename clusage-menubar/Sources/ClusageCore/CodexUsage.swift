@@ -319,25 +319,53 @@ private func codexLimitStatus(payload: [String: Any]) -> CodexLimitStatus? {
     guard let rl = payload["rate_limits"] as? [String: Any] else { return nil }
 
     let credits = rl["credits"] as? [String: Any]
-    let primary = codexLimitWindow(rl["primary"])
-    let secondary = codexLimitWindow(rl["secondary"])
+    let windows = codexLimitWindows(rl["primary"], rl["secondary"])
 
     return CodexLimitStatus(
         planType: rl["plan_type"] as? String,
-        hasCredits: credits?["has_credits"] as? Bool,
+        hasCredits: codexHasCredits(credits),
         creditBalance: (credits?["balance"] as? NSNumber)?.doubleValue,
         spendControlReached: rl["spend_control_reached"] as? Bool,
-        rateLimitReachedType: rl["rate_limit_reached_type"] as? String,
-        primaryUsedPercent: primary.percent,
-        primaryResetsAt: primary.reset,
-        secondaryUsedPercent: secondary.percent,
-        secondaryResetsAt: secondary.reset
+        rateLimitReachedType: codexReachedKind(rl["rate_limit_reached_type"]),
+        primaryUsedPercent: windows.session.percent,
+        primaryResetsAt: windows.session.reset,
+        secondaryUsedPercent: windows.weekly.percent,
+        secondaryResetsAt: windows.weekly.reset
     )
+}
+
+/// `has_credits`, except that an unlimited balance can never be "out of credits".
+func codexHasCredits(_ credits: [String: Any]?) -> Bool? {
+    credits?["unlimited"] as? Bool == true ? true : credits?["has_credits"] as? Bool
+}
+
+/// The reached kind: an object `{"type": …}` on wham/usage, a bare string in the session
+/// logs. "unknown" says nothing about whether anything is blocked.
+func codexReachedKind(_ value: Any?) -> String? {
+    let kind = (value as? [String: Any])?["type"] as? String ?? value as? String
+    return kind == "unknown" ? nil : kind
+}
+
+/// The two windows as (5-hour, weekly). WHY by length and not only position: a plan with
+/// only a weekly limit reports it as the primary window. A window with no recognised length
+/// keeps its slot unless the other one claims it.
+func codexLimitWindows(_ primary: Any?, _ secondary: Any?)
+    -> (session: (percent: Int?, reset: Date?), weekly: (percent: Int?, reset: Date?)) {
+    func isAbout(_ value: Any?, _ target: TimeInterval) -> Bool {
+        guard let window = value as? [String: Any] else { return false }
+        let seconds = (window["limit_window_seconds"] as? NSNumber)?.doubleValue
+            ?? (window["window_minutes"] as? NSNumber).map { $0.doubleValue * 60 }
+        return seconds.map { abs($0 - target) <= target * 0.05 } ?? false
+    }
+    let swapped = isAbout(primary, UsageWindow.week) && !isAbout(secondary, UsageWindow.week)
+        || isAbout(secondary, UsageWindow.fiveHours) && !isAbout(primary, UsageWindow.fiveHours)
+    let first = codexLimitWindow(primary), second = codexLimitWindow(secondary)
+    return swapped ? (second, first) : (first, second)
 }
 
 /// One rate-limit window: `used_percent` (clamped) and its reset as epoch seconds. Accepts
 /// both spellings: the wham/usage API says `reset_at`, the session logs say `resets_at`.
-func codexLimitWindow(_ value: Any?) -> (percent: Int?, reset: Date?) {
+private func codexLimitWindow(_ value: Any?) -> (percent: Int?, reset: Date?) {
     guard let window = value as? [String: Any] else { return (nil, nil) }
     let percent = (window["used_percent"] as? NSNumber).map {
         clampPercent(Int($0.doubleValue.rounded()))

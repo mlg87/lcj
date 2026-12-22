@@ -149,14 +149,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private func setupFetcher() {
         fetcher.onUpdate = { [weak self] state in
             // Called on main thread by UsageFetcher.fetchNow().
-            guard let self else { return }
+            // A result that lands after the provider was hidden would badge it again.
+            guard let self, ProviderVisibilityStore.load().claude else { return }
+            self.reportClaude(state)
+            if self.issueCenter.isDebouncing(.claudeUsage) { return }
             self.latestState = state
             if case .ok(let snap, _) = state { self.lastClaudeWasSpendOnly = snap.spendOnly != nil }
-            self.reportClaude(state)
             self.applyState(state)
         }
         planFetcher.onUpdate = { [weak self] state in
-            guard let self else { return }
+            guard let self, self.codexEnabled else { return }
+            self.reportCodexLimit(state)
+            if self.issueCenter.isDebouncing(.codexLimit) { return }
             self.latestPlanState = state
             switch state {
             case .ok(let plan, let limits, _):
@@ -166,7 +170,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 self.statusView.codexPlan = nil
                 self.statusView.codexAccountLimits = limits
             }
-            self.reportCodexLimit(state)
             self.redraw()
         }
     }
@@ -188,7 +191,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             // clear; drop it rather than badge something the user turned off.
             issueCenter.reportSuccess(.claudeUsage)
         }
-        let codexOn = visibility.codex && CodexScanner.isCodexInstalled()
+        let codexOn = codexEnabled
         let claudeExtrasOn = claudeExtrasEnabled
         // Prices serve both providers' cost extras; start the fetch with the other
         // lanes so it never waits behind a scan.
@@ -210,6 +213,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             issueCenter.reportSuccess(.claudeScan)
         }
         if !codexOn || !claudeExtrasOn { redraw() }
+    }
+
+    /// The Codex lanes need the column to be visible and an install to read.
+    private var codexEnabled: Bool {
+        ProviderVisibilityStore.load().codex && CodexScanner.isCodexInstalled()
     }
 
     /// Cost extras on the Claude card need the card to be visible and a Claude
@@ -281,17 +289,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             // Cached prices first, so a stale-but-present cache prices the cards
             // while the refresh is still on the wire.
             let cached = store.load()
-            await MainActor.run { self?.adoptPriceBook(cached) }
+            await MainActor.run { [weak self] in self?.adoptPriceBook(cached) }
             let refresh = await store.refreshIfNeeded()
             let outcome = refresh.outcome
-            await MainActor.run {
+            await MainActor.run { [weak self] in
                 guard let self else { return }
                 self.pricingInFlight = false
                 self.lastPricingOutcome = outcome
                 if case .failed = outcome { self.lastPricingFailureAt = Date() }
                 else { self.lastPricingFailureAt = nil }
                 self.adoptPriceBook(refresh.book)
-                self.issueCenter.reportPricing(outcome, fetchedAt: self.priceBook?.fetchedAt, now: Date())
+                // Every price consumer may have been hidden during the download.
+                if self.codexEnabled || self.claudeExtrasEnabled {
+                    self.issueCenter.reportPricing(outcome, fetchedAt: self.priceBook?.fetchedAt, now: Date())
+                }
                 self.redraw()
             }
         }
@@ -302,7 +313,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private func adoptPriceBook(_ book: PriceBook?) {
         guard let book, book != priceBook else { return }
         priceBook = book
-        if ProviderVisibilityStore.load().codex && CodexScanner.isCodexInstalled() { scanCodexNow() }
+        if codexEnabled { scanCodexNow() }
         if claudeExtrasEnabled { scanClaudeNow() }
     }
 
@@ -324,6 +335,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             await MainActor.run { [weak self] in
                 guard let self else { return }
                 self.scanInFlight = false
+                guard self.codexEnabled else { return }
                 self.latestCodexState = state
                 self.applyCodexState(state)
                 // Prices landed while this scan ran (the guard above dropped that
@@ -344,11 +356,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             await MainActor.run { [weak self] in
                 guard let self else { return }
                 self.claudeScanInFlight = false
+                guard self.claudeExtrasEnabled else { return }
                 self.latestClaudeScanState = state
                 self.reportClaudeScan(state)
                 self.redraw()
                 // Prices landed while this scan ran: this result is stale-priced.
-                if self.priceBook != book, self.claudeExtrasEnabled { self.scanClaudeNow() }
+                if self.priceBook != book { self.scanClaudeNow() }
             }
         }
     }
@@ -598,17 +611,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         case .degraded(_, let at)?: scanFailed = true; updatedAt = at
         case nil:                   break
         }
-        var plan: CodexPlanUsage?
-        var accountLimits: CodexLimitStatus?
-        var planFailure: String?
-        switch latestPlanState {
-        case .ok(let p, let limits, _)?: plan = p; accountLimits = limits
-        case .degraded(let reason, _, let limits)?: planFailure = reason; accountLimits = limits
-        case nil:                        break
-        }
-        return codexUsageCard(summary: summary, scanFailed: scanFailed, plan: plan,
-                              accountLimits: accountLimits,
-                              planFailureReason: planFailure, budget: CodexBudgetStore.load(),
+        return codexUsageCard(summary: summary, scanFailed: scanFailed, plan: statusView.codexPlan,
+                              accountLimits: statusView.codexAccountLimits,
+                              budget: CodexBudgetStore.load(),
                               updatedAt: updatedAt, now: now, workingDays: WorkingDaysStore.load(),
                               pricing: pricingStatus,
                               collapsed: SectionCollapseStore.collapsedSections(for: .codex))
@@ -866,7 +871,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             let cookie = sanitizeCookie(field.stringValue)
             guard !cookie.isEmpty else { return }  // empty Save == Cancel; never clears
             CookieStore.save(cookie)
-            fetcher.fetchNow()
+            fetcher.fetchNow(cookieChanged: true)
         case .alertSecondButtonReturn:
             NSWorkspace.shared.open(Self.claudeUsageURL)
             promptForCookie(prefill: field.stringValue)  // reopen; keep typed text

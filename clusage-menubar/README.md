@@ -113,7 +113,8 @@ problem is active:
   installed, claude.ai rejected the cookie, Codex sign-in expired, no prices at all).
 - **Two failures in a row** — network errors, timeouts and server (5xx) errors
   raise a problem only on the second consecutive failed refresh, so one dropped
-  request after sleep does not light the badge. Failures you have to act on
+  request after sleep does not light the badge. After the first such failure the
+  last limit reading stays on screen. Failures you have to act on
   (rejected cookie, missing token, an unrecognised response) show at once. A
   successful refresh clears the problem.
 - **Prices** — cached prices are used silently for up to 3 days if the download
@@ -177,7 +178,7 @@ Each turn's `last_token_usage` (the per-turn delta) is priced at the **standard
 API tier** using live prices from [LiteLLM](https://github.com/BerriAI/litellm)'s
 `model_prices_and_context_window.json`: uncached input at the input rate, cached
 input at the cache-read rate, output at the output rate, and a request whose
-input is over a model's long-context threshold (for example 272K tokens) at that
+prompt is over a model's long-context threshold (for example 272K tokens) at that
 tier's rates. Model attribution comes from each session's `turn_context` lines
 (falling back to `session_meta.base_instructions.provenance.model` for ambient
 Codex Desktop sessions). Treat the numbers as API-equivalent estimates, not a
@@ -378,10 +379,11 @@ the session cookie when it is not, or when it fails:
   `claude -p /usage --safe-mode --no-session-persistence --output-format stream-json`.
   Claude Code answers it itself (no model request, no cost) with its own saved login;
   Clusage never reads or stores that login. Both plan limits and a usage-based monthly
-  budget come through. To sign in, run `claude` and use `/login`. The check runs without your
-  `CLAUDE_CODE_OAUTH_TOKEN`, `ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN`,
-  `ANTHROPIC_BASE_URL` and Bedrock/Vertex/Foundry variables, which would point it away
-  from that login.
+  budget (the report's `extra_usage`) come through. To sign in, run `claude` and use `/login`.
+  The check runs without your `CLAUDE_CODE_OAUTH_TOKEN`, `ANTHROPIC_API_KEY`,
+  `ANTHROPIC_AUTH_TOKEN`, `ANTHROPIC_BASE_URL` and Bedrock/Vertex/Foundry variables, which
+  would point it away from that login. Variables set in `~/.claude/settings.json` are applied
+  by Claude Code itself and are not removed.
 - **Session cookie** — the claude.ai cookie pasted in **Settings → Set Session Cookie…**.
 
 If neither works, the problem says what to fix: Claude Code not installed, Claude Code
@@ -437,7 +439,7 @@ so they will not match your bill or the spend meter.
 
 - **Where:** `$CLUSAGE_CLAUDE_HOME/projects`, else `$CLAUDE_CONFIG_DIR/projects`,
   else `~/.claude/projects`; every `.jsonl` below it, including subagent (sidechain)
-  logs, which are billed.
+  logs, which are billed and count toward their parent session.
 - **What is counted:** any log line that carries `message.usage` and a timestamp, not
   only assistant messages (input, output,
   cache-read and cache-creation tokens), timestamped by the line's `timestamp` and
@@ -445,8 +447,8 @@ so they will not match your bill or the spend meter.
   lines are merged by message id + request id (the copy with the most output tokens
   wins) before summing; a message repeated in two files is counted once.
 - **Pricing:** the same LiteLLM price book as Codex. Cache reads bill at the
-  cache-read rate and are added to the input when judging a model's long-context
-  tier; cache writes bill at the 5-minute rate (`ephemeral_5m_input_tokens`) or the
+  cache-read rate; cache reads and writes both count toward a model's long-context
+  threshold. Cache writes bill at the 5-minute rate (`ephemeral_5m_input_tokens`) or the
   1-hour rate (`ephemeral_1h_input_tokens`), and a log that only gives the flat
   `cache_creation_input_tokens` total is priced at the 5-minute rate. A model with
   no price is handled exactly as for Codex (no cost, lower-bound totals, a note).
@@ -516,17 +518,17 @@ read their update feed from `releases/latest/download/appcast.xml`.
 
 ## Troubleshooting
 
-**No session cookie set** — use **Settings → Set Session Cookie…** in the menu bar dropdown.
-Follow the in-app instructions to copy the `Cookie` header from DevTools on
-claude.ai/settings/usage and paste it into the dialog.
+**Claude Code not installed** — Clusage found no `claude` executable and no cookie is
+saved. Install the Claude Code CLI (set `CLUSAGE_CLAUDE_PATH` if it is in an unusual
+place), or use **Settings → Set Session Cookie…** and follow the in-app instructions to
+copy the `Cookie` header from DevTools on claude.ai/settings/usage.
 
-**Cookie rejected or expired** — your session has expired. Log in to claude.ai again,
-then copy a fresh cookie via the same DevTools steps and paste it with
-**Settings → Set Session Cookie…**.
+**Session cookie expired** — claude.ai rejected the saved cookie, which is only used
+without Claude Code. Log in to claude.ai again and paste a fresh cookie the same way, or
+install Claude Code and sign in to stop needing one.
 
-**Unexpected API response** — the usage endpoint returned neither 5-hour/weekly limits
-nor a monthly spend budget, or its format changed. Usage-based orgs need a version with
-[Monthly budgets](#monthly-budgets-usage-based-billing) support.
+**Unrecognized usage data** — the usage reading had neither 5-hour/weekly limits nor a
+monthly spend budget, or its format changed. Choose **Check for Updates…**.
 
 **No Codex column** — the column only appears when `~/.codex/sessions` (or
 `~/.codex/archived_sessions`) exists and **Settings → Show in Menu Bar → Codex** is checked.
@@ -537,8 +539,8 @@ Menu Bar** entries are greyed out, since there is nothing to switch between.
 control, so the gauge falls back to the monthly budget barometer. If your workspace
 does have spend controls, make sure the Codex CLI is signed in (`~/.codex/auth.json`);
 the Codex card says which case you're in: a **Monthly credits** (or **Monthly spend**, for a
-dollar limit) meter for a real limit, a **Monthly budget · personal target** meter plus a
-sign-in note otherwise.
+dollar limit) meter for a real limit, a **Monthly budget · personal target** meter
+otherwise, with a problem in the Issues section if the limit fetch failed.
 
 **Launch at Login doesn't work** — `SMAppService` requires the app to be in a stable
 location (e.g. `/Applications`). It won't work when run via `swift run` or directly

@@ -40,7 +40,6 @@ public struct UsageStatusText: Equatable, Sendable {
     }
 }
 
-/// One limit: title line, bar with pace marker, reset line with pace verdict.
 /// Hover text for a meter's pace marker: where an even spread would be, then the
 /// meter's own pace verdict restated against the line. Reusing `status` keeps the
 /// tooltip from ever disagreeing with the text under the bar.
@@ -54,6 +53,7 @@ public func paceTooltip(pacePercent: Double, status: UsageStatusText?) -> String
     return head + " \(text)."   // "Limit reached"
 }
 
+/// One limit: title line, bar with pace marker, reset line with pace verdict.
 public struct UsageMeter: Equatable, Sendable {
     public let title: String
     public let subtitle: String?
@@ -335,7 +335,7 @@ public func claudeFailureText(_ reason: String) -> (title: String, detail: Strin
                 "Clusage will try again at the next refresh. To check now, choose Open Claude Usage below.")
     case "cli_failed":
         return ("Claude Code didn’t respond",
-                "If this continues, run “claude -p /usage” in the terminal to see the error.")
+                "If this continues, run “claude update”, then “claude -p /usage” in the terminal to see the error.")
     case "no_org_id":
         return ("Session cookie is incomplete",
                 "Copy the whole Cookie value again, then paste it in Settings → Set Session Cookie…")
@@ -499,14 +499,20 @@ public func claudeUsageCard(snapshot: UsageSnapshot?, failureReason: String?, up
 // MARK: - Codex card
 
 /// The Codex card, assembled from the three Codex lanes: the session-log scan
-/// (`summary` / `scanFailed`), the ChatGPT usage fetch (`plan` / `accountLimits` /
-/// `planFailureReason`) and the personal `budget` used when no limit exists.
+/// (`summary` / `scanFailed`), the ChatGPT usage fetch (`plan` / `accountLimits`) and the
+/// personal `budget` used when no limit exists.
+///
 /// `accountLimits` replaces the limits in the session logs, which are only as fresh as the
-/// last Codex turn on this Mac. Fetch failures are shown separately by IssueCenter; missing
-/// prices never turn local token counts into a dollar estimate.
+/// last Codex turn on this Mac. A failed fetch passes a nil `plan`: the credits meter is left
+/// out, and without rate-limit windows the budget meter goes in (when prices are available;
+/// the budget is in dollars, so without a price book there is no meter). The cause is
+/// reported through IssueCenter (see `codexLimitFailureText`).
+///
+/// `pricing` says why dollar figures are missing when `summary` was aggregated
+/// without a price book: still loading, or the fetch failed with no cache.
+/// Token counts always show; a dollar figure is never invented.
 public func codexUsageCard(summary: CodexSummary?, scanFailed: Bool,
                            plan: CodexPlanUsage?, accountLimits: CodexLimitStatus? = nil,
-                           planFailureReason: String?,
                            budget: Double, updatedAt: Date?, now: Date,
                            calendar: Calendar = .current,
                            locale: Locale = .autoupdatingCurrent,
@@ -541,7 +547,7 @@ public func codexUsageCard(summary: CodexSummary?, scanFailed: Bool,
     if let limits, limits.isLimited, plan?.reached != true {
         var reason = "Usage limited"
         if limits.spendControlReached == true { reason = "Org spend control reached" }
-        else if let type = limits.rateLimitReachedType { reason = "Rate limit reached (\(type))" }
+        else if let kind = limits.rateLimitReachedType { reason = codexReachedText(kind) }
         else if limits.hasCredits == false { reason = "Out of credits" }
         let source = accountLimits != nil ? "Reported by ChatGPT" : "Reported by the latest Codex session"
         blocks.append(.callout(UsageCallout(text: reason, detail: source, severity: .critical)))
@@ -562,6 +568,18 @@ public func codexUsageCard(summary: CodexSummary?, scanFailed: Bool,
     let badge = (plan?.planType ?? limits?.planType).map { $0.capitalized }
     return UsageCard(provider: .codex, title: "Codex", badge: badge,
                      freshness: freshnessText(updatedAt, now: now), blocks: blocks)
+}
+
+/// Callout text for a `rate_limit_reached_type` kind; the raw identifier means nothing to a user.
+private func codexReachedText(_ kind: String) -> String {
+    switch kind {
+    case "workspace_owner_credits_depleted", "workspace_member_credits_depleted":
+        return "Workspace out of credits"
+    case "workspace_owner_usage_limit_reached", "workspace_member_usage_limit_reached":
+        return "Workspace usage limit reached"
+    default:
+        return "Rate limit reached"
+    }
 }
 
 // MARK: - Cost blocks (Codex and Claude)
@@ -696,38 +714,40 @@ private func usageDailyChart(_ s: CodexSummary, calendar: Calendar, locale: Loca
     dayFmt.timeZone = calendar.timeZone
     dayFmt.setLocalizedDateFormatFromTemplate("EEEMMMd")
     let tooltips = s.daily.map {
-        "\(dayFmt.string(from: $0.day)): \(formatCost($0.cost)) · \(formatTokens($0.totalTokens)) tokens"
+        "\(dayFmt.string(from: $0.day)): \(formatCost($0.cost, lowerBound: s.last30DaysHasUnpriced)) · \(formatTokens($0.totalTokens)) tokens"
     }
     let peak = values.indices.max { values[$0] < values[$1] }
     let peakValue = peak.map { values[$0] } ?? 0
     let average = s.last30DaysCost / Double(max(1, values.count))
+    // Daily figures carry no unpriced flag of their own, so the 30-day one covers them.
+    let lowerBound = s.last30DaysHasUnpriced
     return UsageDailyChart(
-        title: "Daily cost", subtitle: "last 30 days", trailing: "avg \(formatCost(average, lowerBound: s.last30DaysHasUnpriced))/day",
+        title: "Daily cost", subtitle: "last 30 days", trailing: "avg \(formatCost(average, lowerBound: lowerBound))/day",
         values: values, tooltips: tooltips,
         startLabel: s.daily.first.map { shortDayText($0.day, calendar: calendar, locale: locale) } ?? "",
         endLabel: "Today",
         peakIndex: peakValue > 0 ? peak : nil,
-        peakLabel: peakValue > 0 ? formatCost(peakValue) : nil)
+        peakLabel: peakValue > 0 ? formatCost(peakValue, lowerBound: lowerBound) : nil)
 }
 
 /// Top four models by 7-day cost; the tail folds into one "Other" row rather
 /// than growing the menu for every model a session ever touched.
 private func usageModelBreakdown(_ models: [CodexModelUsage]) -> UsageBreakdown {
-    var rows: [(name: String, cost: Double?, tokens: Int)] = models.prefix(4).map {
-        ($0.model, $0.cost, $0.totalTokens)
+    var rows: [(name: String, cost: Double?, lowerBound: Bool, tokens: Int)] = models.prefix(4).map {
+        ($0.model, $0.cost, false, $0.totalTokens)
     }
     let tail = models.dropFirst(4)
     if !tail.isEmpty {
         // The folded row is a lower bound when any folded model has no price.
         let priced = tail.compactMap(\.cost)
         rows.append(("Other (\(tail.count))", priced.isEmpty ? nil : priced.reduce(0, +),
-                     tail.reduce(0) { $0 + $1.totalTokens }))
+                     priced.count < tail.count, tail.reduce(0) { $0 + $1.totalTokens }))
     }
     let maxCost = rows.compactMap(\.cost).max() ?? 0
     return UsageBreakdown(title: "Top models", subtitle: "last 7 days", rows: rows.map { row in
         let fraction = row.cost.map { maxCost > 0 ? $0 / maxCost : 0 } ?? 0
         // No price: show the tokens and say why there is no dollar figure.
-        let value = row.cost.map { "\(formatCost($0)) · \(formatTokens(row.tokens))" }
+        let value = row.cost.map { "\(formatCost($0, lowerBound: row.lowerBound)) · \(formatTokens(row.tokens))" }
             ?? "no price · \(formatTokens(row.tokens))"
         return UsageBreakdownRow(name: row.name, fraction: fraction, value: value)
     })

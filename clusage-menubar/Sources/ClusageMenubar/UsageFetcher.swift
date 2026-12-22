@@ -22,7 +22,7 @@ final class UsageFetcher: @unchecked Sendable {
     var onUpdate: ((FetchState) -> Void)?
     /// A CLI check can take seconds while the timer, wake and ⌘R all ask for one.
     @MainActor private var inFlight = false
-    /// Set by a request during a fetch: the cookie may have just changed.
+    /// Set when the cookie changes during a fetch, which may still be using the old one.
     @MainActor private var fetchAgain = false
 
     init() {
@@ -45,9 +45,10 @@ final class UsageFetcher: @unchecked Sendable {
     /// a @MainActor context inherits that context; after the awaited nonisolated fetch returns,
     /// control resumes on the main actor so onUpdate is safe to invoke directly.
     @MainActor
-    func fetchNow() {
+    func fetchNow(cookieChanged: Bool = false) {
+        // Any other request is answered by the fetch already running.
         guard !inFlight else {
-            fetchAgain = true
+            if cookieChanged { fetchAgain = true }
             return
         }
         inFlight = true
@@ -106,56 +107,48 @@ final class UsageFetcher: @unchecked Sendable {
         let now = Date()
 
         // Try to extract orgId from the cookie (free operation for devtools copies that
-        // include lastActiveOrg=). Fall back to /api/bootstrap for cookies that omit it.
+        // include lastActiveOrg=). Fall back to /api/bootstrap for cookies that omit it:
+        // some partial pastes don't carry the org UUID. ClaudeUsageBar does the same.
         var org = orgId(fromCookie: cookie)
         if org == nil {
-            org = await Self.bootstrapOrgId(session: session, cookie: cookie)
+            let url = URL(string: "https://claude.ai/api/bootstrap")!
+            switch await get(url, cookie: cookie, session: session) {
+            case .failure(let failure):
+                return .degraded(reason: failure.reason, updatedAt: now)
+            case .success(let data):
+                guard let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+                    return .degraded(reason: "bad_shape", updatedAt: now)
+                }
+                org = (json["account"] as? [String: Any])?["lastActiveOrgId"] as? String
+            }
         }
-        guard let orgId = org else {
+        guard let orgId = org, !orgId.isEmpty else {
             return .degraded(reason: "no_org_id", updatedAt: now)
         }
 
         let usageURL = URL(string: "https://claude.ai/api/organizations/\(orgId)/usage")!
-        let data: Data
-        let response: URLResponse
-        do {
-            (data, response) = try await session.data(for: claudeRequest(url: usageURL, cookie: cookie))
-        } catch {
-            return .degraded(reason: "network", updatedAt: now)
+        switch await get(usageURL, cookie: cookie, session: session) {
+        case .failure(let failure):
+            return .degraded(reason: failure.reason, updatedAt: now)
+        case .success(let data):
+            guard let snapshot = UsageSnapshot.parse(data) else {
+                return .degraded(reason: "bad_shape", updatedAt: now)
+            }
+            return .ok(snapshot, updatedAt: now)
         }
-
-        guard let http = response as? HTTPURLResponse else {
-            return .degraded(reason: "network", updatedAt: now)
-        }
-
-        switch http.statusCode {
-        case 200:
-            break
-        case 401, 403:
-            return .degraded(reason: "http_401", updatedAt: now)
-        default:
-            return .degraded(reason: "http_5xx", updatedAt: now)
-        }
-
-        guard let snapshot = UsageSnapshot.parse(data) else {
-            return .degraded(reason: "bad_shape", updatedAt: now)
-        }
-
-        return .ok(snapshot, updatedAt: now)
     }
 
-    /// GET /api/bootstrap → account.lastActiveOrgId. Returns nil on any failure.
-    ///
-    /// WHY this fallback: some cookie strings (e.g. partial pastes missing lastActiveOrg)
-    /// don't carry the org UUID directly. ClaudeUsageBar uses this same fallback.
-    private static func bootstrapOrgId(session: URLSession, cookie: String) async -> String? {
-        let url = URL(string: "https://claude.ai/api/bootstrap")!
-        guard let (data, resp) = try? await session.data(for: claudeRequest(url: url, cookie: cookie)),
-              (resp as? HTTPURLResponse)?.statusCode == 200,
-              let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-              let account = json["account"] as? [String: Any],
-              let id = account["lastActiveOrgId"] as? String, !id.isEmpty
-        else { return nil }
-        return id
+    private struct RequestFailure: Error { let reason: String }
+
+    /// The body of a 200 response, else the failure reason.
+    private static func get(_ url: URL, cookie: String, session: URLSession) async -> Result<Data, RequestFailure> {
+        guard let (data, response) = try? await session.data(for: claudeRequest(url: url, cookie: cookie)),
+              let http = response as? HTTPURLResponse
+        else { return .failure(RequestFailure(reason: "network")) }
+        switch http.statusCode {
+        case 200:      return .success(data)
+        case 401, 403: return .failure(RequestFailure(reason: "http_401"))
+        default:       return .failure(RequestFailure(reason: "http_5xx"))
+        }
     }
 }

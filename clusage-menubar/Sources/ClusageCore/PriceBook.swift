@@ -27,14 +27,16 @@ public struct PriceTier: Codable, Equatable, Sendable {
     public let output: Double?
     public let cacheRead: Double?
     public let cacheWrite5m: Double?
+    public let cacheWrite1h: Double?
 
     public init(aboveTokens: Int, input: Double? = nil, output: Double? = nil,
-                cacheRead: Double? = nil, cacheWrite5m: Double? = nil) {
+                cacheRead: Double? = nil, cacheWrite5m: Double? = nil, cacheWrite1h: Double? = nil) {
         self.aboveTokens = aboveTokens
         self.input = input
         self.output = output
         self.cacheRead = cacheRead
         self.cacheWrite5m = cacheWrite5m
+        self.cacheWrite1h = cacheWrite1h
     }
 }
 
@@ -155,21 +157,18 @@ public struct PriceBook: Codable, Equatable, Sendable {
         PriceBook(fetchedAt: now, etag: etag, models: models)
     }
 
-    /// Exact key, then the LONGEST key that prefixes `model` where the remainder
-    /// is a date suffix (`-YYYY-MM-DD` or `-YYYYMMDD`, e.g. "gpt-5.6-luna-2026-08-01").
-    /// Longest, not first: "gpt-5.4-mini-2026-03-17" prefixes both "gpt-5.4-mini"
-    /// and "gpt-5.4", and Dictionary order is randomized per process, so a
-    /// first-match scan priced the same model at two different rates depending on
-    /// the launch. WHY the date boundary: a bare prefix priced an unlisted
-    /// "gpt-5.9-foo" or "claude-opus-4-5" at the rate of "gpt-5" or
-    /// "claude-opus-4", a different model. nil when nothing matches: the caller
-    /// shows no cost rather than a wrong one.
+    /// Exact key, then `model` without its date suffix (`-YYYY-MM-DD` or
+    /// `-YYYYMMDD`, e.g. "gpt-5.6-luna-2026-08-01"). WHY only a date suffix: a bare
+    /// prefix priced an unlisted "gpt-5.9-foo" or "claude-opus-4-5" at the rate of
+    /// "gpt-5" or "claude-opus-4", a different model. nil when nothing matches: the
+    /// caller shows no cost rather than a wrong one.
     public func price(forModel model: String?) -> ModelPrice? {
         guard let model, !model.isEmpty else { return nil }
         if let exact = models[model] { return exact }
-        return models.filter { key, _ in
-            model.hasPrefix(key) && Self.isDateSuffix(model.dropFirst(key.count))
-        }.max { $0.key.count < $1.key.count }?.value
+        for length in [9, 11] where Self.isDateSuffix(model.suffix(length)) {
+            return models[String(model.dropLast(length))]
+        }
+        return nil
     }
 
     /// "-YYYY-MM-DD" or "-YYYYMMDD" (ASCII digits only).
@@ -189,6 +188,7 @@ extension PriceBook {
     private static let tierBases: Set<String> = [
         "input_cost_per_token", "output_cost_per_token",
         "cache_read_input_token_cost", "cache_creation_input_token_cost",
+        "cache_creation_input_token_cost_above_1hr",
     ]
 
     /// Reduce LiteLLM's file to the standard-tier rates of OpenAI and Anthropic
@@ -200,8 +200,8 @@ extension PriceBook {
     /// Dropped on purpose: keys with "/" (cloud-hosted copies such as
     /// "azure/…"), other providers and modes, and every non-standard variant
     /// (`_batches`, `_flex`, `_priority`, `_ultrafast`, `_decisions`,
-    /// `_above_12hr`, and tiers of the 1-hour write rate). Only the exact field
-    /// names below are read, so a new variant suffix is ignored, not misread.
+    /// `_above_12hr`). Only the exact field names below are read, so a new variant
+    /// suffix is ignored, not misread.
     public static func filter(litellmJSON: Data, fetchedAt: Date, etag: String?) -> PriceBook? {
         guard let root = (try? JSONSerialization.jsonObject(with: litellmJSON)) as? [String: Any]
         else { return nil }
@@ -235,8 +235,8 @@ extension PriceBook {
         return d.isFinite && d >= 0 ? d : nil
     }
 
-    /// `<base>_above_<N>k_tokens` fields, grouped by N. `_above_1hr_above_200k…`
-    /// resolves to the base "…_above_1hr", which is not a tier base, so it drops.
+    /// `<base>_above_<N>k_tokens` fields, grouped by N. The base is everything before
+    /// the last `_above_`, so the 1-hour write tier keeps its `_above_1hr`.
     private static func tiers(in entry: [String: Any]) -> [PriceTier] {
         var byThreshold: [Int: [String: Double]] = [:]
         for (field, value) in entry {
@@ -258,7 +258,8 @@ extension PriceBook {
                              input: rates["input_cost_per_token"],
                              output: rates["output_cost_per_token"],
                              cacheRead: rates["cache_read_input_token_cost"],
-                             cacheWrite5m: rates["cache_creation_input_token_cost"])
+                             cacheWrite5m: rates["cache_creation_input_token_cost"],
+                             cacheWrite1h: rates["cache_creation_input_token_cost_above_1hr"])
         }
     }
 }
@@ -271,20 +272,21 @@ extension PriceBook {
 ///   convention); a caller whose log reports cache reads separately adds them in.
 ///   The uncached remainder bills at the input rate.
 /// - Cache writes are separate from `input` and bill at their own rates.
-/// - When `input` exceeds a tier's threshold the whole request is repriced at
-///   that tier; the highest threshold passed wins. A rate the tier lacks falls
-///   back to the base rate.
+/// - When the whole prompt (`input` plus both cache writes) exceeds a tier's
+///   threshold the whole request is repriced at that tier; the highest threshold
+///   passed wins. A rate the tier lacks falls back to the base rate.
 /// - Missing rates fall back to the input rate (cache read, 5-minute write),
 ///   and the 1-hour write falls back to the 5-minute write, so an absent field
 ///   never makes tokens free.
 public func requestCost(_ price: ModelPrice, input: Int, cachedInput: Int, output: Int,
                         cacheWrite5m: Int, cacheWrite1h: Int) -> Double {
-    let tier = price.tiers.filter { input > $0.aboveTokens }.max { $0.aboveTokens < $1.aboveTokens }
+    let prompt = input + max(0, cacheWrite5m) + max(0, cacheWrite1h)
+    let tier = price.tiers.filter { prompt > $0.aboveTokens }.max { $0.aboveTokens < $1.aboveTokens }
     let inRate = tier?.input ?? price.input
     let outRate = tier?.output ?? price.output
     let readRate = tier?.cacheRead ?? price.cacheRead ?? inRate
     let write5mRate = tier?.cacheWrite5m ?? price.cacheWrite5m ?? inRate
-    let write1hRate = price.cacheWrite1h ?? write5mRate
+    let write1hRate = tier?.cacheWrite1h ?? price.cacheWrite1h ?? write5mRate
 
     let cached = max(0, min(cachedInput, input))
     let uncached = max(0, input - cached)

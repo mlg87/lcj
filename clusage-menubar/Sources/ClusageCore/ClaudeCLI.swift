@@ -153,8 +153,12 @@ public func fetchClaudeCLIUsage(cliPath: String, environment: [String: String], 
     // Signed out, `/usage` still exits 0, so only `auth status` tells why nothing came back.
     let status = await runCommand(cliPath, ["auth", "status"], environment: childEnvironment, timeout: timeout)
     let auth = status.flatMap { try? JSONSerialization.jsonObject(with: $0.stdout) as? [String: Any] }
-    if auth?["loggedIn"] as? Bool == false { return .degraded(reason: "cli_signed_out", updatedAt: now) }
-    return .degraded(reason: run?.status == 0 ? "cli_no_usage" : "cli_failed", updatedAt: now)
+    let loggedIn = auth?["loggedIn"] as? Bool
+    if loggedIn == false { return .degraded(reason: "cli_signed_out", updatedAt: now) }
+    // An old CLI rejects the newer flags and exits non-zero; signed in, updating it is the fix.
+    // A run that never finished says nothing about the version.
+    let noUsage = run.map { $0.status == 0 || loggedIn == true } ?? false
+    return .degraded(reason: noUsage ? "cli_no_usage" : "cli_failed", updatedAt: now)
 }
 
 /// A finished command; nil when it could not start or ran past `timeout`.
