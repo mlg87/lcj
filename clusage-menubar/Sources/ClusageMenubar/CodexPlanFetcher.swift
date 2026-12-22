@@ -33,6 +33,7 @@ private let browserUserAgent =
 
 final class CodexPlanFetcher: @unchecked Sendable {
     private let session: URLSession
+    @MainActor private var inFlight = false
     /// Called on the main thread with each new state.
     var onUpdate: ((CodexPlanState) -> Void)?
 
@@ -50,9 +51,13 @@ final class CodexPlanFetcher: @unchecked Sendable {
     /// Same @MainActor + plain Task rationale as UsageFetcher.fetchNow().
     @MainActor
     func fetchNow() {
+        // Timer, wake and ⌘R overlap; an older response landing last would overwrite a newer one.
+        guard !inFlight else { return }
+        inFlight = true
         let s = session
         Task {
             let state = await Self.fetch(session: s)
+            self.inFlight = false
             self.onUpdate?(state)
         }
     }

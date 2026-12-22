@@ -128,7 +128,7 @@ final class MenuCardView: NSView, NSViewToolTipOwner {
 
     /// Swaps in a rebuilt card (after a section toggle) and resizes to fit.
     /// Resizing the view is all this view can do; whether an open menu follows is
-    /// up to the owner (see AppDelegate.toggleSection).
+    /// up to the owner (see `onToggle` in AppDelegate.addCollapsibleCard).
     func update(card: UsageCard) {
         self.card = card
         setFrameSize(NSSize(width: frame.width, height: Self.height(of: card)))

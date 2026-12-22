@@ -66,6 +66,13 @@ public struct IssueCenter: Sendable {
         failureCounts[source] = nil
     }
 
+    /// True after a transient failure that has not repeated often enough to raise.
+    /// The caller keeps its last reading meanwhile: blanking it would show dashes
+    /// with nothing in the Issues section to explain them.
+    public func isDebouncing(_ source: IssueSource) -> Bool {
+        raised[source] == nil && failureCounts[source] != nil
+    }
+
     /// Worst first; ties by age (oldest first), then source name so the order is stable.
     public var issues: [Issue] {
         raised.values.sorted {

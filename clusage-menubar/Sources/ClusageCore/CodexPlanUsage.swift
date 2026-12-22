@@ -199,18 +199,20 @@ extension CodexLimitStatus {
         else { return nil }
         let rateLimit = doc["rate_limit"] as? [String: Any]
         let credits = doc["credits"] as? [String: Any]
-        let primary = codexLimitWindow(rateLimit?["primary_window"])
-        let secondary = codexLimitWindow(rateLimit?["secondary_window"])
+        let windows = codexLimitWindows(rateLimit?["primary_window"], rateLimit?["secondary_window"])
+        // `limit_reached` can be set with no kind to go with it.
+        let reachedKind = codexReachedKind(doc["rate_limit_reached_type"])
+            ?? (rateLimit?["limit_reached"] as? Bool == true ? "rate_limit_reached" : nil)
         return CodexLimitStatus(
             planType: (doc["plan_type"] as? String).flatMap { $0.isEmpty ? nil : $0 },
-            hasCredits: credits?["has_credits"] as? Bool,
+            hasCredits: codexHasCredits(credits),
             // Same rule as the log parser: a numeric balance only. Plus sends the string "0".
             creditBalance: (credits?["balance"] as? NSNumber)?.doubleValue,
             spendControlReached: (doc["spend_control"] as? [String: Any])?["reached"] as? Bool,
-            rateLimitReachedType: doc["rate_limit_reached_type"] as? String,
-            primaryUsedPercent: primary.percent,
-            primaryResetsAt: primary.reset,
-            secondaryUsedPercent: secondary.percent,
-            secondaryResetsAt: secondary.reset)
+            rateLimitReachedType: reachedKind,
+            primaryUsedPercent: windows.session.percent,
+            primaryResetsAt: windows.session.reset,
+            secondaryUsedPercent: windows.weekly.percent,
+            secondaryResetsAt: windows.weekly.reset)
     }
 }
