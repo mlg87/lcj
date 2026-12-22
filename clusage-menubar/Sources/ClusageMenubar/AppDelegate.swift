@@ -161,10 +161,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             self.reportCodexLimit(state)
             if self.issueCenter.isDebouncing(.codexLimit) { return }
             self.latestPlanState = state
-            if case .ok(let usage, _) = state {
-                self.statusView.codexPlan = usage
-            } else {
+            switch state {
+            case .ok(let plan, let limits, _):
+                self.statusView.codexPlan = plan
+                self.statusView.codexAccountLimits = limits
+            case .degraded(_, _, let limits):
                 self.statusView.codexPlan = nil
+                self.statusView.codexAccountLimits = limits
             }
             self.redraw()
         }
@@ -240,12 +243,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         switch state {
         case .ok:
             issueCenter.reportSuccess(.codexLimit)
-        case .degraded(let reason, let at):
-            // "No spend control on this plan" is a plan property, not a failure.
-            guard let text = codexLimitFailureText(reason) else {
-                issueCenter.reportSuccess(.codexLimit)
-                return
-            }
+        case .degraded(let reason, let at, _):
+            let text = codexLimitFailureText(reason)
             issueCenter.reportFailure(.codexLimit, transient: isTransientFailure(reason), severity: text.severity,
                                       title: text.title, detail: text.detail, now: at)
         }
@@ -504,8 +503,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     /// a Claude plan that has none, so both readings are named then.
     private func centerDashDashedLabel(showCodex: Bool) -> String {
         guard statusView.claudeWeeklyOnly else { return "5-hour" }
-        if showCodex, case .ok(let summary, _)? = latestCodexState,
-           summary.limitStatus?.primaryUsedPercent != nil {
+        if showCodex, statusView.codexLimits?.primaryUsedPercent != nil {
             return "even pace (CLD) · 5-hour (GPT)"
         }
         return "even pace"
@@ -612,9 +610,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         case .degraded(_, let at)?: scanFailed = true; updatedAt = at
         case nil:                   break
         }
-        var plan: CodexPlanUsage?
-        if case .ok(let p, _)? = latestPlanState { plan = p }
-        return codexUsageCard(summary: summary, scanFailed: scanFailed, plan: plan,
+        return codexUsageCard(summary: summary, scanFailed: scanFailed, plan: statusView.codexPlan,
+                              accountLimits: statusView.codexAccountLimits,
                               budget: CodexBudgetStore.load(),
                               updatedAt: updatedAt, now: now, workingDays: WorkingDaysStore.load(),
                               pricing: pricingStatus,
@@ -803,7 +800,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     /// resets on a calendar month boundary: a billing-anniversary reset keeps the calendar pace,
     /// so offering the setting there would do nothing.
     private var hasCodexSpendLimit: Bool {
-        if case .ok(let plan, _)? = latestPlanState { return isMonthBoundaryReset(plan.resetsAt) }
+        if case .ok(let plan?, _, _)? = latestPlanState { return isMonthBoundaryReset(plan.resetsAt) }
         return false
     }
 

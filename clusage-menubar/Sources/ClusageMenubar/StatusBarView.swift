@@ -101,6 +101,11 @@ final class StatusBarView: NSView {
     /// Monthly spend-control state from ChatGPT; when present the MO cell is a
     /// true percent-of-limit gauge instead of the $-budget barometer.
     var codexPlan: CodexPlanUsage?
+    /// Rate-limit state from ChatGPT; nil when the last fetch failed.
+    var codexAccountLimits: CodexLimitStatus?
+    /// ChatGPT's limits, else the ones in the newest local session log (stale once the account
+    /// is used elsewhere, so only a fallback).
+    var codexLimits: CodexLimitStatus? { codexAccountLimits ?? codexSummary?.limitStatus }
     /// Which providers the user wants shown (ProviderVisibilityStore).
     var visibility: ProviderVisibility = .both
     /// Reference "now" for countdown text, set by AppDelegate once per repaint so
@@ -120,7 +125,7 @@ final class StatusBarView: NSView {
     /// fills in a second later.
     var showsCodexColumn: Bool {
         guard visibility.codex else { return false }
-        return codexSummary != nil || codexPlan != nil || !visibility.claude
+        return codexSummary != nil || codexPlan != nil || codexAccountLimits != nil || !visibility.claude
     }
 
     /// Claude renders when the user wants it, and also whenever Codex ends up
@@ -415,8 +420,11 @@ final class StatusBarView: NSView {
 
     // MARK: - Codex block: a 2-row cell grid
     //
-    //   1D $16.2   7D $30.1
-    //   MO ▓▓░ 84%  RST 8/31
+    //   1D $16.2   7D $30.1          5H     ▓▓░ 32%   WK ▓░░ 15%
+    //   MO ▓▓░ 84%  RST 8/31         RESETS 2:39 AM   7D  $30.1
+    //
+    // Left: plans without rate-limit windows. Right: Plus/Pro, whose 5-hour and weekly
+    // windows are what stop usage, laid out like the Claude block.
     //
     // A column = one label + one cell per row. Label widths and content widths
     // are shared across both rows, so labels right-align to a common edge and
@@ -571,10 +579,24 @@ final class StatusBarView: NSView {
         return cols
     }
 
-    /// The Codex 2×2 block: 1D/MO on the left, 7D/RST on the right. RST (the
-    /// monthly reset date) only exists when ChatGPT reports a real limit.
+    /// The Codex 2×2 block. With rate-limit windows: 5H/RESETS on the left, WK/7D on the
+    /// right. Otherwise 1D/MO on the left, 7D/RST on the right; RST (the monthly reset date)
+    /// only exists when ChatGPT reports a real limit.
     private func codexGridColumns() -> [GridColumn] {
         let c = codexDisplay()
+        if let limits = codexLimits, limits.sessionBucket != nil || limits.weeklyBucket != nil {
+            func gauge(_ bucket: Bucket?) -> GridCell {
+                guard let b = bucket else { return .gauge(percent: 0, text: "–", color: .labelColor) }
+                return .gauge(percent: b.percent, text: "\(b.percent)%", color: fillColor(for: b.percent))
+            }
+            return [
+                GridColumn(topLabel: menuBarShortLabel("5H"), bottomLabel: Self.resetLabel,
+                           top: gauge(limits.sessionBucket),
+                           bottom: .text(menuBarTime(limits.primaryResetsAt), tint: .labelColor)),
+                GridColumn(topLabel: menuBarShortLabel("WEEK"), bottomLabel: "7D",
+                           top: gauge(limits.weeklyBucket), bottom: .text(c.week, tint: .labelColor)),
+            ]
+        }
         // With a real limit, show it in the limit's own unit (credits, or dollars when it is in
         // USD). The 1D/7D cells are API-equivalent dollar estimates and have no equivalent in
         // the limit's unit.
@@ -605,9 +627,10 @@ final class StatusBarView: NSView {
     // One block per provider, marked by an icon spanning both rows. Each row is
     // one limit: label · draining segmented bar · "% left" · reset countdown.
     // The model-scoped weekly limit replaces the all-models one only when it is
-    // the tighter of the two (labelled "Wk(F)"). Codex shows the real monthly
-    // limit when ChatGPT reports one, otherwise the personal $ budget, labelled
-    // "Budget" so it is never mistaken for a provider limit.
+    // the tighter of the two (labelled "Wk(F)"). Codex shows its 5-hour and weekly
+    // windows when ChatGPT reports them (Plus/Pro), else the real monthly limit when
+    // ChatGPT reports one, otherwise the personal $ budget, labelled "Budget" so it
+    // is never mistaken for a provider limit.
 
     private static let segCount = 5
     private static let segW: CGFloat = 4
@@ -675,6 +698,12 @@ final class StatusBarView: NSView {
     }
 
     private func codexRemainingRows(now: Date) -> [RemainingRow] {
+        if let limits = codexLimits {
+            let rows = [limits.sessionBucket.map { remainingRow(label: "5h", bucket: $0, now: now) },
+                        limits.weeklyBucket.map { remainingRow(label: "Wk", bucket: $0, now: now) }]
+                .compactMap { $0 }
+            if !rows.isEmpty { return rows }
+        }
         if let plan = codexPlan {
             let left = 100 - plan.usedPercent
             // Countdown only when the month label can't imply the reset (see codexGridColumns).
@@ -830,14 +859,14 @@ final class StatusBarView: NSView {
     private func centerDashRows() -> [CenterDashRow] {
         var rows: [CenterDashRow] = []
         if showsCodexColumn {
-            let limits = codexSummary?.limitStatus
+            let limits = codexLimits
             let primary = limits?.primaryUsedPercent
             let secondary = limits?.secondaryUsedPercent
             if primary != nil || secondary != nil {
                 rows.append(CenterDashRow(
                     name: "GPT", week: secondary, dashed: primary,
-                    valueText: "W\(secondary.map(String.init) ?? "–") · H\(primary.map(String.init) ?? "–")",
-                    resetsAt: limits?.primaryResetsAt))
+                    valueText: "\(dashValue("Wk", secondary)) · \(dashValue("5h", primary))",
+                    resetsAt: primary != nil ? limits?.primaryResetsAt : limits?.secondaryResetsAt))
             } else if let plan = codexPlan {
                 // Monthly is the long window, so it takes the solid fill.
                 // The limit's own unit (credits, or dollars when it is in USD), not the
@@ -878,9 +907,9 @@ final class StatusBarView: NSView {
             let evenBurn = usagePace(usedPercent: Double(week?.percent ?? 0), resetsAt: week?.resetsAt,
                                      windowLength: UsageWindow.week, now: renderDate)
                 .map { Int($0.expectedPercent.rounded()) }
-            var value = "W\(week.map { String($0.percent) } ?? "–")"
+            var value = dashValue("Wk", week?.percent)
             if let scoped = snap?.weeklyScoped {
-                value += " · \(menuBarShortLabel(scoped.label))\(scoped.percent)"
+                value += " · \(dashValue(menuBarShortLabel(scoped.label), scoped.percent))"
             }
             rows.append(CenterDashRow(name: "CLD", week: week?.percent, dashed: evenBurn,
                                       valueText: value, resetsAt: week?.resetsAt))
@@ -890,10 +919,16 @@ final class StatusBarView: NSView {
             rows.append(CenterDashRow(name: "CLD",
                                       week: week,
                                       dashed: hour,
-                                      valueText: "W\(week.map(String.init) ?? "–") · H\(hour.map(String.init) ?? "–")",
+                                      valueText: "\(dashValue("Wk", week)) · \(dashValue("5h", hour))",
                                       resetsAt: isDegraded ? nil : snapshot?.session?.resetsAt))
         }
         return rows
+    }
+
+    /// One Center Dash limit value, named the way the Remaining layout names it: "Wk 15%",
+    /// "5h –". Bare letters ("W15 · H32") did not say which number was which.
+    private func dashValue(_ label: String, _ percent: Int?) -> String {
+        "\(label) \(percent.map { "\($0)%" } ?? "–")"
     }
 
     private func centerDashPreferredWidth() -> CGFloat {

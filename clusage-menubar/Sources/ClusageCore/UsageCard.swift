@@ -473,19 +473,20 @@ public func claudeUsageCard(snapshot: UsageSnapshot?, failureReason: String?, up
 // MARK: - Codex card
 
 /// The Codex card, assembled from the three Codex lanes: the session-log scan
-/// (`summary` / `scanFailed`), the ChatGPT spend-control fetch (`plan`) and the
+/// (`summary` / `scanFailed`), the ChatGPT usage fetch (`plan` / `accountLimits`) and the
 /// personal `budget` used when no limit exists.
 ///
-/// A failed limit fetch passes a nil `plan`: the credits meter is left out and the
-/// budget meter goes in (when prices are available; the budget is in dollars, so
-/// without a price book there is no meter). The cause is reported through
-/// IssueCenter (see `codexLimitFailureText`).
+/// `accountLimits` replaces the limits in the session logs, which are only as fresh as the
+/// last Codex turn on this Mac. A failed fetch passes a nil `plan`: the credits meter is left
+/// out, and without rate-limit windows the budget meter goes in (when prices are available;
+/// the budget is in dollars, so without a price book there is no meter). The cause is
+/// reported through IssueCenter (see `codexLimitFailureText`).
 ///
 /// `pricing` says why dollar figures are missing when `summary` was aggregated
 /// without a price book: still loading, or the fetch failed with no cache.
 /// Token counts always show; a dollar figure is never invented.
 public func codexUsageCard(summary: CodexSummary?, scanFailed: Bool,
-                           plan: CodexPlanUsage?,
+                           plan: CodexPlanUsage?, accountLimits: CodexLimitStatus? = nil,
                            budget: Double, updatedAt: Date?, now: Date,
                            calendar: Calendar = .current,
                            locale: Locale = .autoupdatingCurrent,
@@ -493,23 +494,19 @@ public func codexUsageCard(summary: CodexSummary?, scanFailed: Bool,
                            pricing: PricingStatus = .ready,
                            collapsed: Set<String> = []) -> UsageCard {
     var blocks: [UsageCardBlock] = []
-    let limits = summary?.limitStatus
+    let limits = accountLimits ?? summary?.limitStatus
     let hasWindows = limits?.primaryUsedPercent != nil || limits?.secondaryUsedPercent != nil
 
     // Limits first: they are what the menu bar raised the question about.
-    if let limits, hasWindows {
-        if let p = limits.primaryUsedPercent {
-            blocks.append(.meter(limitMeter(
-                title: "Session", subtitle: "5-hour",
-                bucket: Bucket(percent: p, resetsAt: limits.primaryResetsAt, label: "5H"),
-                windowLength: UsageWindow.fiveHours, now: now, calendar: calendar, locale: locale)))
-        }
-        if let s = limits.secondaryUsedPercent {
-            blocks.append(.meter(limitMeter(
-                title: "Weekly", subtitle: nil,
-                bucket: Bucket(percent: s, resetsAt: limits.secondaryResetsAt, label: "WEEK"),
-                windowLength: UsageWindow.week, now: now, calendar: calendar, locale: locale)))
-        }
+    if let session = limits?.sessionBucket {
+        blocks.append(.meter(limitMeter(
+            title: "Session", subtitle: "5-hour", bucket: session,
+            windowLength: UsageWindow.fiveHours, now: now, calendar: calendar, locale: locale)))
+    }
+    if let week = limits?.weeklyBucket {
+        blocks.append(.meter(limitMeter(
+            title: "Weekly", subtitle: nil, bucket: week,
+            windowLength: UsageWindow.week, now: now, calendar: calendar, locale: locale)))
     }
     if let plan {
         blocks.append(.meter(spendControlMeter(plan, now: now, calendar: calendar, locale: locale,
@@ -524,10 +521,10 @@ public func codexUsageCard(summary: CodexSummary?, scanFailed: Bool,
     if let limits, limits.isLimited, plan?.reached != true {
         var reason = "Usage limited"
         if limits.spendControlReached == true { reason = "Org spend control reached" }
-        else if let type = limits.rateLimitReachedType { reason = "Rate limit reached (\(type))" }
+        else if let kind = limits.rateLimitReachedType { reason = codexReachedText(kind) }
         else if limits.hasCredits == false { reason = "Out of credits" }
-        blocks.append(.callout(UsageCallout(text: reason, detail: "Reported by the latest Codex session",
-                                            severity: .critical)))
+        let source = accountLimits != nil ? "Reported by ChatGPT" : "Reported by the latest Codex session"
+        blocks.append(.callout(UsageCallout(text: reason, detail: source, severity: .critical)))
     } else if let balance = limits?.creditBalance {
         blocks.append(.note("Credits remaining: \(formatCost(balance))"))
     }
@@ -545,6 +542,18 @@ public func codexUsageCard(summary: CodexSummary?, scanFailed: Bool,
     let badge = (plan?.planType ?? limits?.planType).map { $0.capitalized }
     return UsageCard(provider: .codex, title: "Codex", badge: badge,
                      freshness: freshnessText(updatedAt, now: now), blocks: blocks)
+}
+
+/// Callout text for a `rate_limit_reached_type` kind; the raw identifier means nothing to a user.
+private func codexReachedText(_ kind: String) -> String {
+    switch kind {
+    case "workspace_owner_credits_depleted", "workspace_member_credits_depleted":
+        return "Workspace out of credits"
+    case "workspace_owner_usage_limit_reached", "workspace_member_usage_limit_reached":
+        return "Workspace usage limit reached"
+    default:
+        return "Rate limit reached"
+    }
 }
 
 // MARK: - Cost blocks (Codex and Claude)

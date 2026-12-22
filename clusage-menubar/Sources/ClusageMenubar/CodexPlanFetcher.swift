@@ -1,5 +1,6 @@
-/// CodexPlanFetcher.swift — fetches the monthly Codex spend-control state from
-/// ChatGPT's internal usage endpoint (see ClusageCore.CodexPlanUsage).
+/// CodexPlanFetcher.swift — fetches the monthly Codex spend-control state and the
+/// account's rate-limit windows from ChatGPT's internal usage endpoint (see
+/// ClusageCore.CodexPlanUsage and CodexLimitStatus.parse(whamUsage:)).
 ///
 /// Auth is zero-setup: the Codex CLI already maintains an OAuth access token in
 /// ~/.codex/auth.json (tokens.access_token); we send it as a Bearer token, the
@@ -12,17 +13,19 @@
 /// a plain file the CLI keeps fresh, so there is no Keychain ACL problem to
 /// route around and nothing for the user to copy.
 ///
-/// Failure vocabulary: no_token / no_spend_control / http_401 / http_5xx /
-/// network / bad_shape. A stale token (401) self-heals the next time the user
-/// runs Codex.
+/// Failure vocabulary: no_token / http_401 / http_5xx / network / bad_shape.
+/// A stale token (401) self-heals the next time the user runs Codex.
 
 import ClusageCore
 import Foundation
 
 enum CodexPlanState {
-    case ok(CodexPlanUsage, updatedAt: Date)
-    /// reasons: no_token / no_spend_control / http_401 / network / bad_shape
-    case degraded(reason: String, updatedAt: Date)
+    /// `plan` is nil when the account has no spend control (Plus/Pro and plain business plans).
+    case ok(plan: CodexPlanUsage?, limits: CodexLimitStatus, updatedAt: Date)
+    /// reasons: no_token / http_401 / http_5xx / network / bad_shape
+    /// `limits` is set when the windows parsed but the spend control did not, so a changed
+    /// spend shape raises the warning without discarding the live windows.
+    case degraded(reason: String, updatedAt: Date, limits: CodexLimitStatus? = nil)
 }
 
 private let browserUserAgent =
@@ -30,6 +33,7 @@ private let browserUserAgent =
 
 final class CodexPlanFetcher: @unchecked Sendable {
     private let session: URLSession
+    @MainActor private var inFlight = false
     /// Called on the main thread with each new state.
     var onUpdate: ((CodexPlanState) -> Void)?
 
@@ -47,9 +51,13 @@ final class CodexPlanFetcher: @unchecked Sendable {
     /// Same @MainActor + plain Task rationale as UsageFetcher.fetchNow().
     @MainActor
     func fetchNow() {
+        // Timer, wake and ⌘R overlap; an older response landing last would overwrite a newer one.
+        guard !inFlight else { return }
+        inFlight = true
         let s = session
         Task {
             let state = await Self.fetch(session: s)
+            self.inFlight = false
             self.onUpdate?(state)
         }
     }
@@ -101,15 +109,16 @@ final class CodexPlanFetcher: @unchecked Sendable {
             return .degraded(reason: "http_5xx", updatedAt: now)
         }
 
+        guard let limits = CodexLimitStatus.parse(whamUsage: data) else {
+            return .degraded(reason: "bad_shape", updatedAt: now)
+        }
         switch CodexPlanUsage.parseOutcome(data) {
         case .parsed(let usage):
-            return .ok(usage, updatedAt: now)
+            return .ok(plan: usage, limits: limits, updatedAt: now)
         case .noSpendControl:
-            // Valid response, but this plan exposes no spend control.
-            return .degraded(reason: "no_spend_control", updatedAt: now)
+            return .ok(plan: nil, limits: limits, updatedAt: now)
         case .badShape:
-            // A limit is there but unreadable: the endpoint probably changed.
-            return .degraded(reason: "bad_shape", updatedAt: now)
+            return .degraded(reason: "bad_shape", updatedAt: now, limits: limits)
         }
     }
 }

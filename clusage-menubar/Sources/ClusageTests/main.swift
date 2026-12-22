@@ -906,7 +906,7 @@ func testCodexPlanParseOutcome() {
     } else { expect(false, "outcome: valid limit parses") }
     expect(CodexPlanUsage.parse(#"{"spend_control":{"individual_limit":{"used":"1"}}}"#.data(using: .utf8)!) == nil,
            "outcome: parse() stays nil for a malformed limit")
-    expectEqual(codexLimitFailureText("bad_shape")?.severity, .warning, "outcome: bad_shape is a warning issue")
+    expectEqual(codexLimitFailureText("bad_shape").severity, .warning, "outcome: bad_shape is a warning issue")
     expect(!isTransientFailure("bad_shape"), "outcome: bad_shape raises immediately")
 }
 
@@ -1667,6 +1667,125 @@ func testCodexUsageCard() {
     }
 }
 
+/// Plus/Pro: wham/usage reports the 5-hour and weekly windows; the session logs hold the
+/// values from this Mac's last Codex turn and go stale once the account is used elsewhere.
+func testCodexAccountLimits() {
+    let (cal, now) = codexTestCalendar()
+    let en = Locale(identifier: "en_US")
+    // Real Plus response shape (2026-12-13), ids removed.
+    let plusBody = Data(#"""
+    {"plan_type":"plus","rate_limit":{"allowed":true,"limit_reached":false,
+      "primary_window":{"used_percent":32,"limit_window_seconds":18000,"reset_after_seconds":1340,"reset_at":1797225082},
+      "secondary_window":{"used_percent":15,"limit_window_seconds":604800,"reset_after_seconds":432762,"reset_at":1797656504}},
+     "code_review_rate_limit":null,"additional_rate_limits":null,
+     "credits":{"has_credits":false,"unlimited":false,"overage_limit_reached":false,"balance":"0"},
+     "spend_control":{"reached":false,"individual_limit":null},"rate_limit_reached_type":null}
+    """#.utf8)
+    guard let plus = CodexLimitStatus.parse(whamUsage: plusBody) else {
+        expect(false, "account limits: Plus body parses")
+        return
+    }
+    expectEqual(plus.primaryUsedPercent, 32, "account limits: 5-hour used_percent")
+    expectEqual(plus.primaryResetsAt, Date(timeIntervalSince1970: 1797225082), "account limits: 5-hour reset_at")
+    expectEqual(plus.secondaryUsedPercent, 15, "account limits: weekly used_percent")
+    expectEqual(plus.secondaryResetsAt, Date(timeIntervalSince1970: 1797656504), "account limits: weekly reset_at")
+    expectEqual(plus.planType, "plus", "account limits: plan_type")
+    expectEqual(plus.hasCredits, false, "account limits: has_credits")
+    expect(!plus.isLimited, "account limits: no add-on credits on Plus with windows left is not a block")
+    expect(CodexPlanUsage.parse(plusBody) == nil, "account limits: Plus has no spend control")
+
+    let business = CodexLimitStatus.parse(whamUsage: Data(#"{"plan_type":"business","rate_limit":null,"credits":{"has_credits":true}}"#.utf8))
+    expect(business?.primaryUsedPercent == nil && business?.secondaryUsedPercent == nil,
+           "account limits: null rate_limit leaves both windows empty")
+    expect(CodexLimitStatus.parse(whamUsage: Data("not json".utf8)) == nil, "account limits: non-JSON body → nil")
+    expect(CodexLimitStatus.parse(whamUsage: Data(#"{"error":{"message":"x"}}"#.utf8)) == nil,
+           "account limits: a body without plan_type is not a usage response")
+
+    // The newest local log, from a turn long before: 3% / 4%, 5-hour window already reset.
+    let stale = CodexLimitStatus(planType: "plus", hasCredits: false, creditBalance: nil,
+                                 spendControlReached: nil, rateLimitReachedType: nil,
+                                 primaryUsedPercent: 3, primaryResetsAt: now.addingTimeInterval(-3600),
+                                 secondaryUsedPercent: 4, secondaryResetsAt: now.addingTimeInterval(86_400 * 5))
+    let summary = aggregateCodexUsage(turnsBySession: ["a.jsonl": [
+        CodexTurn(timestamp: now.addingTimeInterval(-86_400), inputTokens: 1000, cachedInputTokens: 0,
+                  outputTokens: 0, totalTokens: 1000, model: "gpt-5.6-sol")]],
+        limitStatus: stale, now: now, calendar: cal)
+    func callouts(_ card: UsageCard) -> [UsageCallout] {
+        card.blocks.compactMap { if case .callout(let c) = $0 { return c }; return nil }
+    }
+
+    let live = codexUsageCard(summary: summary, scanFailed: false, plan: nil, accountLimits: plus,
+                              budget: 100, updatedAt: now, now: now, calendar: cal, locale: en)
+    expectEqual(meters(live).prefix(2).map(\.fillPercent), [32, 15], "codex card: ChatGPT's windows replace the log's")
+    expect(callouts(live).isEmpty, "codex card: no out-of-credits callout on Plus with windows left")
+
+    let fallback = codexUsageCard(summary: summary, scanFailed: false, plan: nil,
+                                  budget: 100, updatedAt: now, now: now, calendar: cal, locale: en)
+    expectEqual(meters(fallback).prefix(2).map(\.fillPercent), [3, 4], "codex card: log windows when the fetch failed")
+    expect(callouts(fallback).isEmpty, "codex card: log has_credits false beside windows is not a block either")
+
+    // A credit-only plan (no windows) that ran out is still blocked, and says who reported it.
+    let outOfCredits = CodexLimitStatus(planType: "business", hasCredits: false, creditBalance: nil,
+                                        spendControlReached: nil, rateLimitReachedType: nil, primaryUsedPercent: nil)
+    let blocked = codexUsageCard(summary: summary, scanFailed: false, plan: nil, accountLimits: outOfCredits,
+                                 budget: 100, updatedAt: now, now: now, calendar: cal, locale: en)
+    expectEqual(callouts(blocked).first, UsageCallout(text: "Out of credits", detail: "Reported by ChatGPT", severity: .critical),
+                "codex card: out of credits without windows is a block")
+}
+
+func testCodexLimitShapes() {
+    let (cal, now) = codexTestCalendar()
+    func wham(_ rateLimit: String, extra: String = "") -> CodexLimitStatus {
+        let body = #"{"plan_type":"plus","rate_limit":\#(rateLimit)\#(extra)}"#
+        return CodexLimitStatus.parse(whamUsage: Data(body.utf8))!
+    }
+    func callout(_ limits: CodexLimitStatus) -> String? {
+        let card = codexUsageCard(summary: nil, scanFailed: false, plan: nil, accountLimits: limits,
+                                  budget: 100, updatedAt: now, now: now, calendar: cal)
+        return card.blocks.compactMap { if case .callout(let c) = $0 { return c.text }; return nil }.first
+    }
+    let open = #"{"limit_reached":false,"primary_window":{"used_percent":10,"limit_window_seconds":18000}}"#
+
+    let kinds = [
+        ("rate_limit_reached", "Rate limit reached"),
+        ("workspace_owner_credits_depleted", "Workspace out of credits"),
+        ("workspace_member_credits_depleted", "Workspace out of credits"),
+        ("workspace_owner_usage_limit_reached", "Workspace usage limit reached"),
+        ("workspace_member_usage_limit_reached", "Workspace usage limit reached"),
+    ]
+    for (kind, text) in kinds {
+        let status = wham(open, extra: #","rate_limit_reached_type":{"type":"\#(kind)"}"#)
+        expectEqual(status.rateLimitReachedType, kind, "reached kind: \(kind) read from the object")
+        expectEqual(callout(status), text, "reached kind: \(kind) has readable text")
+    }
+    let unknown = wham(open, extra: #","rate_limit_reached_type":{"type":"unknown"}"#)
+    expect(!unknown.isLimited && callout(unknown) == nil, "reached kind: unknown is ignored")
+    let flagOnly = wham(#"{"limit_reached":true,"primary_window":{"used_percent":100,"limit_window_seconds":18000}}"#)
+    expectEqual(callout(flagOnly), "Rate limit reached", "reached kind: limit_reached without a kind")
+
+    let weeklyOnly = wham(#"{"primary_window":{"used_percent":40,"limit_window_seconds":604800,"reset_at":1797656504},"secondary_window":null}"#)
+    expect(weeklyOnly.sessionBucket == nil, "windows: a weekly-only primary is not the 5-hour window")
+    expectEqual(weeklyOnly.weeklyBucket?.percent, 40, "windows: a weekly-only primary is the weekly window")
+    expectEqual(weeklyOnly.secondaryResetsAt, Date(timeIntervalSince1970: 1797656504), "windows: its reset moves with it")
+
+    let swapped = wham(#"{"primary_window":{"used_percent":40,"limit_window_seconds":604800},"secondary_window":{"used_percent":7,"limit_window_seconds":18000}}"#)
+    expectEqual([swapped.primaryUsedPercent, swapped.secondaryUsedPercent], [7, 40], "windows: swapped by length")
+    let noLength = wham(#"{"primary_window":{"used_percent":1},"secondary_window":{"used_percent":2}}"#)
+    expectEqual([noLength.primaryUsedPercent, noLength.secondaryUsedPercent], [1, 2], "windows: no length keeps the slot")
+    let otherLength = wham(#"{"primary_window":{"used_percent":1,"limit_window_seconds":86400},"secondary_window":{"used_percent":2,"limit_window_seconds":2592000}}"#)
+    expectEqual([otherLength.primaryUsedPercent, otherLength.secondaryUsedPercent], [1, 2], "windows: other lengths keep the slot")
+
+    let logged = parseCodexLimitStatus("""
+    {"timestamp":"2026-08-26T19:34:25.107Z","type":"event_msg","payload":{"type":"token_count","rate_limits":{"primary":{"used_percent":40,"window_minutes":10080},"secondary":null,"rate_limit_reached_type":"unknown"}}}
+    """)
+    expect(logged?.primaryUsedPercent == nil && logged?.secondaryUsedPercent == 40, "windows: the logs' window_minutes")
+    expect(logged?.isLimited == false, "reached kind: unknown is ignored in the logs too")
+
+    let unlimited = #","credits":{"has_credits":false,"unlimited":true}"#
+    let business = wham("null", extra: unlimited)
+    expect(!business.isLimited && callout(business) == nil, "credits: unlimited is never out of credits")
+}
+
 // MARK: - Run all tests
 
 // MARK: - Issues
@@ -1826,11 +1945,10 @@ func testFailureWording() {
     expect(isTransientFailure("network") && isTransientFailure("http_5xx"), "wording: network and 5xx are transient")
     expect(!isTransientFailure("http_401") && !isTransientFailure("bad_shape") && !isTransientFailure("no_cookie"),
            "wording: auth and parse failures are not transient")
-    expect(codexLimitFailureText("no_spend_control") == nil, "wording: no spend control is not a failure")
-    expectEqual(codexLimitFailureText("http_401")?.severity, .error, "wording: expired Codex sign-in is an error")
-    expectEqual(codexLimitFailureText("no_token")?.title, "Codex not signed in", "wording: missing token")
-    expectEqual(codexLimitFailureText("network")?.severity, .warning, "wording: Codex limit failures keep the budget meter")
-    expect(codexLimitFailureText("something_new") != nil, "wording: unknown reasons still report")
+    expectEqual(codexLimitFailureText("http_401").severity, .error, "wording: expired Codex sign-in is an error")
+    expectEqual(codexLimitFailureText("no_token").title, "Codex not signed in", "wording: missing token")
+    expectEqual(codexLimitFailureText("network").severity, .warning, "wording: Codex limit failures keep the budget meter")
+    expectEqual(codexLimitFailureText("something_new").title, "Unexpected Codex limit response", "wording: unknown reasons still report")
     expectEqual(claudeScanFailureText("no_projects_dir").title, "Claude logs not found", "wording: missing Claude projects folder")
     expectEqual(claudeScanFailureText("scan_failed").title, "Claude log scan failed", "wording: other Claude scan failures")
     let partial = claudeScanFailureText("partial_read")
@@ -2227,6 +2345,8 @@ testWorkingDays()
 testWorkingDaysCards()
 testCodexUsdLimit()
 testCodexUsageCard()
+testCodexAccountLimits()
+testCodexLimitShapes()
 testWeeklyOnlyParse()
 testBindingWeekly()
 testMenuBarWeeklyPace()
