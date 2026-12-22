@@ -100,14 +100,41 @@ public struct CodexPlanUsage: Equatable, Sendable {
                                      grouping: !whole, locale: locale)
     }
 
-    /// Parse the wham/usage response body. Returns nil when the response has
-    /// no spend_control.individual_limit (plans without workspace spend
-    /// controls) — callers fall back to the local dollar-budget barometer.
+    /// What a wham/usage body says about the spend control.
+    public enum ParseOutcome: Equatable, Sendable {
+        case parsed(CodexPlanUsage)
+        /// The plan genuinely has no per-user limit (`spend_control` or
+        /// `individual_limit` absent or null) in a body that carries `plan_type`.
+        /// Not a failure.
+        case noSpendControl
+        /// A limit is present but unreadable, or the body is not the expected JSON.
+        /// A changed response shape must not look like a plan without a limit.
+        case badShape
+    }
+
+    /// Parse the wham/usage response body. Returns nil when no usable limit is
+    /// present (either `noSpendControl` or `badShape`); callers that need to tell
+    /// them apart use `parseOutcome`.
     public static func parse(_ body: Data) -> CodexPlanUsage? {
-        guard let doc = try? JSONSerialization.jsonObject(with: body) as? [String: Any],
-              let spend = doc["spend_control"] as? [String: Any],
-              let limit = spend["individual_limit"] as? [String: Any]
-        else { return nil }
+        if case .parsed(let usage) = parseOutcome(body) { return usage }
+        return nil
+    }
+
+    public static func parseOutcome(_ body: Data) -> ParseOutcome {
+        guard let doc = try? JSONSerialization.jsonObject(with: body) as? [String: Any] else { return .badShape }
+        // "No spend control" is only believable from a body that is recognisably a
+        // usage response. `{}` or an error envelope returned with HTTP 200 would
+        // otherwise clear a workspace limit that is still in force and silently
+        // fall back to the personal budget.
+        let isUsageResponse = doc["plan_type"] is String
+        guard let rawSpend = doc["spend_control"], !(rawSpend is NSNull) else {
+            return isUsageResponse ? .noSpendControl : .badShape
+        }
+        guard let spend = rawSpend as? [String: Any] else { return .badShape }
+        guard let rawLimit = spend["individual_limit"], !(rawLimit is NSNull) else {
+            return isUsageResponse ? .noSpendControl : .badShape
+        }
+        guard let limit = rawLimit as? [String: Any] else { return .badShape }
 
         // limit/used/remaining arrive as strings; be tolerant of numbers too. "nan"/"inf" parse
         // as Doubles, so finiteness is checked along with the size bound.
@@ -119,7 +146,7 @@ public struct CodexPlanUsage: Equatable, Sendable {
             guard let value, value.isFinite, abs(value) <= maxAmount else { return nil }
             return value
         }
-        guard let limitAmount = amount("limit"), let usedAmount = amount("used") else { return nil }
+        guard let limitAmount = amount("limit"), let usedAmount = amount("used") else { return .badShape }
 
         let remaining = amount("remaining") ?? max(0, limitAmount - usedAmount)
         let percent: Int
@@ -136,7 +163,7 @@ public struct CodexPlanUsage: Equatable, Sendable {
             resetsAt = Date(timeIntervalSince1970: epoch.doubleValue)
         }
 
-        return CodexPlanUsage(
+        return .parsed(CodexPlanUsage(
             limitAmount: limitAmount,
             usedAmount: usedAmount,
             remainingAmount: remaining,
@@ -144,6 +171,6 @@ public struct CodexPlanUsage: Equatable, Sendable {
             resetsAt: resetsAt,
             reached: (spend["reached"] as? Bool) ?? false,
             planType: (doc["plan_type"] as? String).flatMap { $0.isEmpty ? nil : $0 },
-            unit: CodexLimitUnit(json: limit["unit"]))
+            unit: CodexLimitUnit(json: limit["unit"])))
     }
 }

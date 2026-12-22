@@ -5,9 +5,12 @@
 /// (menuNeedsUpdate delegate) so the dropdown always shows fresh data: one drawn
 /// card per provider (MenuCardView, fed by ClusageCore.UsageCard), then actions.
 ///
-/// Three refresh lanes share one cadence: the claude.ai limit fetch (UsageFetcher),
-/// the Codex local session-log scan (CodexScanner), and the ChatGPT monthly
-/// spend-control fetch (CodexPlanFetcher). The Codex lanes are no-ops on Macs
+/// Five refresh lanes share one cadence: the claude.ai limit fetch (UsageFetcher),
+/// the Claude Code log scan (ClaudeScanner), the Codex local session-log scan
+/// (CodexScanner), the ChatGPT monthly spend-control fetch (CodexPlanFetcher), and
+/// the LiteLLM price book (PricingStore: at most one successful download per 24
+/// hours, a failed download is retried at most hourly, and only while a provider's
+/// cost extras are showing). The Codex lanes are no-ops on Macs
 /// without a Codex install — the scanner degrades before touching the network,
 /// and the plan fetcher stops at the missing ~/.codex/auth.json.
 
@@ -42,6 +45,28 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     /// thread in synchronous file I/O, and can land out of order — a slow older
     /// scan overwriting latestCodexState with staler data than is on screen.
     private var scanInFlight = false
+    private var latestClaudeScanState: ClaudeScanState?
+    /// Same guard as `scanInFlight`, for the Claude log scan.
+    private var claudeScanInFlight = false
+
+    // MARK: Pricing
+    private let pricingStore = PricingStore()
+    /// Prices used to turn logged tokens into dollars; nil until the cache loads
+    /// or the first fetch lands. There is no built-in fallback.
+    private var priceBook: PriceBook?
+    private var pricingInFlight = false
+    /// When the last download attempt failed; `shouldAttemptPricingRefresh` holds
+    /// further attempts for an hour so a persistent failure does not re-download
+    /// ~5 MB on every refresh tick.
+    private var lastPricingFailureAt: Date?
+    /// What the last refresh attempt did, nil before the first finishes. Read by
+    /// the issues framework.
+    private(set) var lastPricingOutcome: PricingOutcome?
+
+    // MARK: Issues
+    /// Every lane reports here after each attempt; the menu bar badge and the
+    /// dropdown's Issues section both read it, so they cannot disagree.
+    private var issueCenter = IssueCenter()
     /// Sparkle. nil when the process has no SUFeedURL, which means it is running unbundled
     /// (`swift run`): there SPUStandardUpdaterController reports a misconfigured updater
     /// in an alert a few seconds after launch.
@@ -123,13 +148,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private func setupFetcher() {
         fetcher.onUpdate = { [weak self] state in
             // Called on main thread by UsageFetcher.fetchNow().
-            guard let self else { return }
+            // A result that lands after the provider was hidden would badge it again.
+            guard let self, ProviderVisibilityStore.load().claude else { return }
+            self.reportClaude(state)
+            if self.issueCenter.isDebouncing(.claudeUsage) { return }
             self.latestState = state
             if case .ok(let snap, _) = state { self.lastClaudeWasSpendOnly = snap.spendOnly != nil }
             self.applyState(state)
         }
         planFetcher.onUpdate = { [weak self] state in
-            guard let self else { return }
+            guard let self, self.codexEnabled else { return }
+            self.reportCodexLimit(state)
+            if self.issueCenter.isDebouncing(.codexLimit) { return }
             self.latestPlanState = state
             if case .ok(let usage, _) = state {
                 self.statusView.codexPlan = usage
@@ -152,11 +182,145 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let visibility = ProviderVisibilityStore.load()
         if visibility.claude {
             fetcher.fetchNow()
+        } else {
+            // A hidden provider is not fetched, so its last failure would never
+            // clear; drop it rather than badge something the user turned off.
+            issueCenter.reportSuccess(.claudeUsage)
         }
-        if visibility.codex && CodexScanner.isCodexInstalled() {
+        let codexOn = codexEnabled
+        let claudeExtrasOn = claudeExtrasEnabled
+        // Prices serve both providers' cost extras; start the fetch with the other
+        // lanes so it never waits behind a scan.
+        if codexOn || claudeExtrasOn {
+            refreshPricingIfNeeded()
+        } else {
+            issueCenter.reportSuccess(.pricing)
+        }
+        if codexOn {
             planFetcher.fetchNow()
             scanCodexNow()
+        } else {
+            issueCenter.reportSuccess(.codexLimit)
+            issueCenter.reportSuccess(.codexScan)
         }
+        if claudeExtrasOn {
+            scanClaudeNow()
+        } else {
+            issueCenter.reportSuccess(.claudeScan)
+        }
+        if !codexOn || !claudeExtrasOn { redraw() }
+    }
+
+    /// The Codex lanes need the column to be visible and an install to read.
+    private var codexEnabled: Bool {
+        ProviderVisibilityStore.load().codex && CodexScanner.isCodexInstalled()
+    }
+
+    /// Cost extras on the Claude card need the card to be visible and a Claude
+    /// projects folder to read, the same rule the Codex column follows.
+    private var claudeExtrasEnabled: Bool {
+        ProviderVisibilityStore.load().claude && ClaudeScanner.hasLogs()
+    }
+
+    // MARK: Issue reporting
+
+    private func reportClaude(_ state: FetchState) {
+        switch state {
+        case .ok:
+            issueCenter.reportSuccess(.claudeUsage)
+        case .degraded(let reason, let at):
+            let text = claudeFailureText(reason)
+            // Error: a failed fetch leaves the card and menu bar with no data at all.
+            issueCenter.reportFailure(.claudeUsage, transient: isTransientFailure(reason), severity: .error,
+                                      title: text.title, detail: text.detail, now: at)
+        }
+    }
+
+    private func reportCodexLimit(_ state: CodexPlanState) {
+        switch state {
+        case .ok:
+            issueCenter.reportSuccess(.codexLimit)
+        case .degraded(let reason, let at):
+            // "No spend control on this plan" is a plan property, not a failure.
+            guard let text = codexLimitFailureText(reason) else {
+                issueCenter.reportSuccess(.codexLimit)
+                return
+            }
+            issueCenter.reportFailure(.codexLimit, transient: isTransientFailure(reason), severity: text.severity,
+                                      title: text.title, detail: text.detail, now: at)
+        }
+    }
+
+    private func reportCodexScan(_ state: CodexScanState) {
+        switch state {
+        case .ok:
+            issueCenter.reportSuccess(.codexScan)
+        case .degraded(let reason, let at):
+            let text = codexScanFailureText(reason)
+            // The scan only runs when an install exists, so a failure is a local
+            // filesystem problem that a retry will not fix by itself.
+            issueCenter.reportFailure(.codexScan, transient: false, severity: .warning,
+                                      title: text.title, detail: text.detail, now: at)
+        }
+    }
+
+    private func reportClaudeScan(_ state: ClaudeScanState) {
+        switch state {
+        case .ok:
+            issueCenter.reportSuccess(.claudeScan)
+        case .degraded(let reason, let at, _):
+            let text = claudeScanFailureText(reason)
+            // A local filesystem problem that a retry will not fix by itself.
+            issueCenter.reportFailure(.claudeScan, transient: false, severity: .warning,
+                                      title: text.title, detail: text.detail, now: at)
+        }
+    }
+
+    /// Load the cached price book, then ask the server if the cache is over 24
+    /// hours old. Everything blocking (file read, 5 MB download, JSON filter)
+    /// runs off the main thread; only the results are applied here.
+    private func refreshPricingIfNeeded() {
+        guard !pricingInFlight,
+              shouldAttemptPricingRefresh(book: priceBook, lastFailureAt: lastPricingFailureAt, now: Date())
+        else { return }
+        pricingInFlight = true
+        let store = pricingStore
+        Task.detached(priority: .utility) { [weak self] in
+            // Cached prices first, so a stale-but-present cache prices the cards
+            // while the refresh is still on the wire.
+            let cached = store.load()
+            await MainActor.run { [weak self] in self?.adoptPriceBook(cached) }
+            let refresh = await store.refreshIfNeeded()
+            let outcome = refresh.outcome
+            await MainActor.run { [weak self] in
+                guard let self else { return }
+                self.pricingInFlight = false
+                self.lastPricingOutcome = outcome
+                if case .failed = outcome { self.lastPricingFailureAt = Date() }
+                else { self.lastPricingFailureAt = nil }
+                self.adoptPriceBook(refresh.book)
+                // Every price consumer may have been hidden during the download.
+                if self.codexEnabled || self.claudeExtrasEnabled {
+                    self.issueCenter.reportPricing(outcome, fetchedAt: self.priceBook?.fetchedAt, now: Date())
+                }
+                self.redraw()
+            }
+        }
+    }
+
+    /// Use `book` when it differs from the current one and re-price the Codex and
+    /// Claude history. The per-file scan caches make those re-scans cheap.
+    private func adoptPriceBook(_ book: PriceBook?) {
+        guard let book, book != priceBook else { return }
+        priceBook = book
+        if codexEnabled { scanCodexNow() }
+        if claudeExtrasEnabled { scanClaudeNow() }
+    }
+
+    private var pricingStatus: PricingStatus {
+        if priceBook != nil { return .ready }
+        if case .failed? = lastPricingOutcome { return .unavailable }
+        return .loading
     }
 
     /// Run the blocking filesystem scan off the main thread, then apply on main.
@@ -165,13 +329,39 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private func scanCodexNow() {
         guard !scanInFlight else { return }
         scanInFlight = true
+        let book = priceBook
         Task.detached(priority: .utility) {
-            let state = CodexScanner.shared.scan()
+            let state = CodexScanner.shared.scan(priceBook: book)
             await MainActor.run { [weak self] in
                 guard let self else { return }
                 self.scanInFlight = false
+                guard self.codexEnabled else { return }
                 self.latestCodexState = state
                 self.applyCodexState(state)
+                // Prices landed while this scan ran (the guard above dropped that
+                // request), so the result is unpriced or stale-priced: go again.
+                if self.priceBook != book { self.scanCodexNow() }
+            }
+        }
+    }
+
+    /// Same shape as `scanCodexNow`: the scan reads hundreds of MB on first run, so
+    /// it never runs on the main actor.
+    private func scanClaudeNow() {
+        guard !claudeScanInFlight else { return }
+        claudeScanInFlight = true
+        let book = priceBook
+        Task.detached(priority: .utility) {
+            let state = ClaudeScanner.shared.scan(priceBook: book)
+            await MainActor.run { [weak self] in
+                guard let self else { return }
+                self.claudeScanInFlight = false
+                guard self.claudeExtrasEnabled else { return }
+                self.latestClaudeScanState = state
+                self.reportClaudeScan(state)
+                self.redraw()
+                // Prices landed while this scan ran: this result is stale-priced.
+                if self.priceBook != book { self.scanClaudeNow() }
             }
         }
     }
@@ -190,6 +380,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     private func applyCodexState(_ state: CodexScanState) {
+        reportCodexScan(state)
         switch state {
         case .ok(let summary, _):
             statusView.codexSummary = summary
@@ -204,6 +395,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         // text and draw() renders it, so two separate Date() reads could straddle
         // a minute boundary and clip "1h" into "59m".
         statusView.renderDate = Date()
+        statusView.issueSeverity = issueCenter.worst
         statusView.needsDisplay = true
         statusItem.length = statusView.preferredWidth()
     }
@@ -276,8 +468,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         // The working-days setting only means something when a monthly budget is on screen.
         let showWorkingDays = (showClaudeSection && hasClaudeSpendBudget) || (showCodexSection && hasCodexSpendLimit)
 
+        // Above the provider cards, and only while something is wrong.
+        if let issues = issuesCard(issueCenter.issues, now: now) {
+            addView(MenuCardView(card: issues), to: menu)
+            menu.addItem(.separator())
+        }
         if showClaudeSection {
-            addView(MenuCardView(card: claudeCard(now: now)), to: menu)
+            addCollapsibleCard(provider: .claude, to: menu) { [unowned self] in claudeCard(now: $0) }
             // Center Dash overlays two windows on one track, so it needs a key.
             if statusView.style == .centerDash {
                 addView(MenuBarKeyView(dashedLabel: centerDashDashedLabel(showCodex: showCodexSection)), to: menu)
@@ -285,7 +482,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         if showCodexSection {
             if showClaudeSection { menu.addItem(.separator()) }
-            addView(MenuCardView(card: codexCard(now: now)), to: menu)
+            addCollapsibleCard(provider: .codex, to: menu) { [unowned self] in codexCard(now: $0) }
         }
 
         menu.addItem(.separator())
@@ -355,15 +552,52 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         menu.addItem(item)
     }
 
+    /// A provider card whose stats area collapses on click. The rebuild closure
+    /// reads the persisted collapse state itself (claudeCard / codexCard), so a
+    /// toggle is: save, rebuild, resize.
+    private func addCollapsibleCard(provider: Provider, to menu: NSMenu, build: @escaping (Date) -> UsageCard) {
+        let view = MenuCardView(card: build(Date()))
+        let item = NSMenuItem()
+        item.view = view
+        item.isEnabled = false
+        menu.addItem(item)
+        view.onToggle = { [weak view, weak item, weak menu] section in
+            let collapsed = SectionCollapseStore.isCollapsed(provider: provider, section: section)
+            SectionCollapseStore.setCollapsed(!collapsed, provider: provider, section: section)
+            guard let view else { return }
+            view.update(card: build(Date()))   // resizes the view itself
+            // Live resize is a best effort: itemChanged is public API that asks the
+            // open menu to re-measure the item. If the menu ignores it, the saved
+            // state still applies the next time the menu opens (menuNeedsUpdate
+            // rebuilds every card), and the view has already resized itself, so
+            // nothing draws outside its bounds.
+            if let item, let menu { menu.itemChanged(item) }
+        }
+    }
+
     private func claudeCard(now: Date) -> UsageCard {
+        var summary: ClaudeSummary?
+        var scanFailed = false
+        switch latestClaudeScanState {
+        case .ok(let s, _)?:  summary = s
+        case .degraded(_, _, let partial?)?: summary = partial   // issue shows the warning
+        case .degraded?:      scanFailed = true
+        case nil:             break
+        }
+        let enabled = claudeExtrasEnabled
+        let pricing = pricingStatus
+        let collapsed = SectionCollapseStore.collapsedSections(for: .claude)
         switch latestState {
         case .ok(let snap, let updatedAt)?:
             return claudeUsageCard(snapshot: snap, failureReason: nil, updatedAt: updatedAt, now: now,
-                                   workingDays: WorkingDaysStore.load())
+                                   workingDays: WorkingDaysStore.load(), extrasEnabled: enabled,
+                                   summary: summary, scanFailed: scanFailed, pricing: pricing, collapsed: collapsed)
         case .degraded(let reason, let updatedAt)?:
-            return claudeUsageCard(snapshot: nil, failureReason: reason, updatedAt: updatedAt, now: now)
+            return claudeUsageCard(snapshot: nil, failureReason: reason, updatedAt: updatedAt, now: now,
+                                   extrasEnabled: enabled, summary: summary, scanFailed: scanFailed, pricing: pricing, collapsed: collapsed)
         case nil:
-            return claudeUsageCard(snapshot: nil, failureReason: nil, updatedAt: nil, now: now)
+            return claudeUsageCard(snapshot: nil, failureReason: nil, updatedAt: nil, now: now,
+                                   extrasEnabled: enabled, summary: summary, scanFailed: scanFailed, pricing: pricing, collapsed: collapsed)
         }
     }
 
@@ -379,15 +613,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         case nil:                   break
         }
         var plan: CodexPlanUsage?
-        var planFailure: String?
-        switch latestPlanState {
-        case .ok(let p, _)?:            plan = p
-        case .degraded(let reason, _)?: planFailure = reason
-        case nil:                       break
-        }
+        if case .ok(let p, _)? = latestPlanState { plan = p }
         return codexUsageCard(summary: summary, scanFailed: scanFailed, plan: plan,
-                              planFailureReason: planFailure, budget: CodexBudgetStore.load(),
-                              updatedAt: updatedAt, now: now, workingDays: WorkingDaysStore.load())
+                              budget: CodexBudgetStore.load(),
+                              updatedAt: updatedAt, now: now, workingDays: WorkingDaysStore.load(),
+                              pricing: pricingStatus,
+                              collapsed: SectionCollapseStore.collapsedSections(for: .codex))
     }
 
     private func addOpenURLItem(to menu: NSMenu, title: String, url: URL) {
