@@ -157,12 +157,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         planFetcher.onUpdate = { [weak self] state in
             guard let self else { return }
             self.latestPlanState = state
-            if case .ok(let plan, let limits, _) = state {
+            switch state {
+            case .ok(let plan, let limits, _):
                 self.statusView.codexPlan = plan
                 self.statusView.codexAccountLimits = limits
-            } else {
+            case .degraded(_, _, let limits):
                 self.statusView.codexPlan = nil
-                self.statusView.codexAccountLimits = nil
+                self.statusView.codexAccountLimits = limits
             }
             self.reportCodexLimit(state)
             self.redraw()
@@ -234,12 +235,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         switch state {
         case .ok:
             issueCenter.reportSuccess(.codexLimit)
-        case .degraded(let reason, let at):
-            // "No spend control on this plan" is a plan property, not a failure.
-            guard let text = codexLimitFailureText(reason) else {
-                issueCenter.reportSuccess(.codexLimit)
-                return
-            }
+        case .degraded(let reason, let at, _):
+            let text = codexLimitFailureText(reason)
             issueCenter.reportFailure(.codexLimit, transient: isTransientFailure(reason), severity: text.severity,
                                       title: text.title, detail: text.detail, now: at)
         }
@@ -605,7 +602,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         var planFailure: String?
         switch latestPlanState {
         case .ok(let p, let limits, _)?: plan = p; accountLimits = limits
-        case .degraded(let reason, _)?:  planFailure = reason
+        case .degraded(let reason, _, let limits)?: planFailure = reason; accountLimits = limits
         case nil:                        break
         }
         return codexUsageCard(summary: summary, scanFailed: scanFailed, plan: plan,

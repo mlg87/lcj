@@ -129,11 +129,9 @@ public func isTransientFailure(_ reason: String) -> Bool {
 }
 
 /// Codex limit-fetch reasons (CodexPlanFetcher's vocabulary) as an issue title and
-/// next step. nil for "no_spend_control": that plan has no monthly limit, which is
-/// not a failure.
-public func codexLimitFailureText(_ reason: String) -> (title: String, detail: String, severity: IssueSeverity)? {
+/// next step.
+public func codexLimitFailureText(_ reason: String) -> (title: String, detail: String, severity: IssueSeverity) {
     switch reason {
-    case "no_spend_control": return nil
     case "no_token":  return ("Codex not signed in", "Sign in with the Codex CLI to show your monthly limit", .warning)
     case "http_401":  return ("Codex sign-in expired", "Run codex once to refresh it", .error)
     case "network":   return ("Codex limit fetch failed", "Network error; retrying on the next refresh", .warning)

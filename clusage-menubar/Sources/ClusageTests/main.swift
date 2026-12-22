@@ -896,7 +896,7 @@ func testCodexPlanParseOutcome() {
     } else { expect(false, "outcome: valid limit parses") }
     expect(CodexPlanUsage.parse(#"{"spend_control":{"individual_limit":{"used":"1"}}}"#.data(using: .utf8)!) == nil,
            "outcome: parse() stays nil for a malformed limit")
-    expectEqual(codexLimitFailureText("bad_shape")?.severity, .warning, "outcome: bad_shape is a warning issue")
+    expectEqual(codexLimitFailureText("bad_shape").severity, .warning, "outcome: bad_shape is a warning issue")
     expect(!isTransientFailure("bad_shape"), "outcome: bad_shape raises immediately")
 }
 
@@ -1597,7 +1597,7 @@ func testCodexUsageCard() {
                 "codex card: a reached spend control says so")
 
     // No spend control: the personal budget, labelled as a target.
-    let budget = codexUsageCard(summary: light, scanFailed: false, plan: nil, planFailureReason: "no_spend_control",
+    let budget = codexUsageCard(summary: light, scanFailed: false, plan: nil, planFailureReason: nil,
                                 budget: 100, updatedAt: now, now: now, calendar: cal, locale: en)
     expectEqual(meters(budget).first?.title, "Monthly budget", "codex card: budget meter without a limit")
     expectEqual(meters(budget).first?.subtitle, "personal target", "codex card: budget says it is not a provider cap")
@@ -1872,11 +1872,10 @@ func testFailureWording() {
     expect(isTransientFailure("network") && isTransientFailure("http_5xx"), "wording: network and 5xx are transient")
     expect(!isTransientFailure("http_401") && !isTransientFailure("bad_shape") && !isTransientFailure("no_cookie"),
            "wording: auth and parse failures are not transient")
-    expect(codexLimitFailureText("no_spend_control") == nil, "wording: no spend control is not a failure")
-    expectEqual(codexLimitFailureText("http_401")?.severity, .error, "wording: expired Codex sign-in is an error")
-    expectEqual(codexLimitFailureText("no_token")?.title, "Codex not signed in", "wording: missing token")
-    expectEqual(codexLimitFailureText("network")?.severity, .warning, "wording: Codex limit failures keep the budget meter")
-    expect(codexLimitFailureText("something_new") != nil, "wording: unknown reasons still report")
+    expectEqual(codexLimitFailureText("http_401").severity, .error, "wording: expired Codex sign-in is an error")
+    expectEqual(codexLimitFailureText("no_token").title, "Codex not signed in", "wording: missing token")
+    expectEqual(codexLimitFailureText("network").severity, .warning, "wording: Codex limit failures keep the budget meter")
+    expectEqual(codexLimitFailureText("something_new").title, "Unexpected Codex limit response", "wording: unknown reasons still report")
     expectEqual(claudeScanFailureText("no_projects_dir").title, "Claude logs not found", "wording: missing Claude projects folder")
     expectEqual(claudeScanFailureText("scan_failed").title, "Claude log scan failed", "wording: other Claude scan failures")
     let partial = claudeScanFailureText("partial_read")

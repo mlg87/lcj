@@ -476,7 +476,8 @@ public func claudeUsageCard(snapshot: UsageSnapshot?, failureReason: String?, up
 /// (`summary` / `scanFailed`), the ChatGPT usage fetch (`plan` / `accountLimits` /
 /// `planFailureReason`) and the personal `budget` used when no limit exists.
 /// `accountLimits` replaces the limits in the session logs, which are only as fresh as the
-/// last Codex turn on this Mac.
+/// last Codex turn on this Mac. Fetch failures are shown separately by IssueCenter; missing
+/// prices never turn local token counts into a dollar estimate.
 public func codexUsageCard(summary: CodexSummary?, scanFailed: Bool,
                            plan: CodexPlanUsage?, accountLimits: CodexLimitStatus? = nil,
                            planFailureReason: String?,

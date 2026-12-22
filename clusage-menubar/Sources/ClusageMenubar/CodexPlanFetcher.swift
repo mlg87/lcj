@@ -23,7 +23,9 @@ enum CodexPlanState {
     /// `plan` is nil when the account has no spend control (Plus/Pro and plain business plans).
     case ok(plan: CodexPlanUsage?, limits: CodexLimitStatus, updatedAt: Date)
     /// reasons: no_token / http_401 / http_5xx / network / bad_shape
-    case degraded(reason: String, updatedAt: Date)
+    /// `limits` is set when the windows parsed but the spend control did not, so a changed
+    /// spend shape raises the warning without discarding the live windows.
+    case degraded(reason: String, updatedAt: Date, limits: CodexLimitStatus? = nil)
 }
 
 private let browserUserAgent =
@@ -105,6 +107,13 @@ final class CodexPlanFetcher: @unchecked Sendable {
         guard let limits = CodexLimitStatus.parse(whamUsage: data) else {
             return .degraded(reason: "bad_shape", updatedAt: now)
         }
-        return .ok(plan: CodexPlanUsage.parse(data), limits: limits, updatedAt: now)
+        switch CodexPlanUsage.parseOutcome(data) {
+        case .parsed(let usage):
+            return .ok(plan: usage, limits: limits, updatedAt: now)
+        case .noSpendControl:
+            return .ok(plan: nil, limits: limits, updatedAt: now)
+        case .badShape:
+            return .degraded(reason: "bad_shape", updatedAt: now, limits: limits)
+        }
     }
 }
