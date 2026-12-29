@@ -2,6 +2,8 @@
 
 Monorepo for personal Claude Code skills, plugins, and related tooling.
 
+Clusage has its own page at [clusage.masoncod.es](https://clusage.masoncod.es).
+
 ## Projects
 
 | Directory | What it is |
